@@ -37,9 +37,6 @@ class WalletService(private val context: Context) {
     private var lastDaemonStatusUpdate: Long = 0
     private var connectionStatus: Wallet.ConnectionStatus = Wallet.ConnectionStatus.ConnectionStatus_Disconnected
 
-    // Whether the open wallet was given a daemon login. Set when the wallet is initialised.
-    private var daemonLoginGiven = false
-
     // The ids of the transfer that is built and not yet out, kept over repeated broadcasts. A
     // transfer the wallet had to split has several, and the wallet drops each one a daemon took
     private var builtTxIds: List<String> = emptyList()
@@ -249,7 +246,6 @@ class WalletService(private val context: Context) {
         // init already talks to the daemon, so the proxy has to be in place before it runs
         wallet.init(0, currentProxy())
         wallet.setTrustedDaemon(trustNode)
-        daemonLoginGiven = WalletManager.getInstance().daemonUsername.isNotEmpty()
     }
 
     internal enum class DaemonChange {
@@ -278,13 +274,10 @@ class WalletService(private val context: Context) {
     internal fun changeDaemon(node: NodeInfo, trustNode: Boolean): DaemonChange {
         val wallet = wallet ?: return DaemonChange.NoWallet
 
-        // The engine keeps the login it was last given and has no call to drop it, so a daemon
-        // that has none would be offered the previous daemon's
-        val hasLogin = node.hasLogin()
-        if (daemonLoginGiven && !hasLogin) return DaemonChange.NeedsReopen
-
         wallet.pauseRefresh()
         try {
+            // A daemon without a login takes the previous daemon's away: init() drops the
+            // login the wallet holds when it is given none (DaemonLoginTest holds it to that)
             WalletManager.getInstance().setDaemon(node)
             // init() is what lets the requests through again, so nothing that can fail
             // comes between the two
@@ -312,7 +305,6 @@ class WalletService(private val context: Context) {
             wallet.startRefresh()
         }
 
-        daemonLoginGiven = hasLogin
         // what is known of the previous daemon says nothing about this one
         lastDaemonStatusUpdate = 0
         listener?.updated = true
