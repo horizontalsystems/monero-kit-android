@@ -136,6 +136,14 @@ fun SendScreen(
             if (uiState.sendSuccess) {
                 Text("Transaction sent successfully!", color = Color.Green)
             }
+            val unresolvedSend = uiState.unresolvedSend
+            if (unresolvedSend != null) {
+                Text(unresolvedSend, color = MaterialTheme.colorScheme.error)
+                Text("Check the history before sending again. Sending is off until then.")
+                Button(onClick = { sendViewModel.unresolvedSendChecked() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("I checked the history")
+                }
+            }
 
             Button(
                 onClick = {

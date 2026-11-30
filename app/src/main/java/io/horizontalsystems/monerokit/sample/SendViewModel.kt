@@ -33,7 +33,11 @@ data class SendUiState(
 
     val isSending: Boolean = false,
     val sendSuccess: Boolean = false,
-    val sendError: String? = null
+    val sendError: String? = null,
+
+    // A send that may be in the network. Until the user has looked at the history and said so,
+    // nothing more can be sent: the same transfer sent again could pay twice
+    val unresolvedSend: String? = null
 )
 
 class SendViewModel : ViewModel() {
@@ -69,7 +73,8 @@ class SendViewModel : ViewModel() {
             val isValidAmount = amountLong != null && amountLong > 0 && currentState.amountError == null
 
             val canEstimate = isValidAddress && isValidAmount
-            val canActuallySend = canEstimate && currentState.estimatedFee != null && !currentState.isLoadingFee && currentState.feeError == null
+            val canActuallySend = canEstimate && currentState.estimatedFee != null && !currentState.isLoadingFee &&
+                currentState.feeError == null && currentState.unresolvedSend == null
 
             if (currentState.canEstimateFee != canEstimate || currentState.canSend != canActuallySend) {
                 _uiState.update {
@@ -163,8 +168,13 @@ class SendViewModel : ViewModel() {
         }
     }
 
+    /** The user has looked at the history after a send that may have gone out. */
+    fun unresolvedSendChecked() {
+        _uiState.update { it.copy(unresolvedSend = null) }
+    }
+
     fun sendTransaction() {
-        if (!_uiState.value.canSend) return
+        if (!_uiState.value.canSend || _uiState.value.unresolvedSend != null) return
 
         val amountLong = xmrStringToPiconero(_uiState.value.amountString)
         if (amountLong == null || amountLong <= 0) {
@@ -195,7 +205,10 @@ class SendViewModel : ViewModel() {
                         is SendResult.NotSent -> it.copy(isSending = false, sendError = "Not sent: ${result.message}")
                         is SendResult.Unknown -> it.copy(
                             isSending = false,
-                            sendError = "May have been sent, check the history before sending again: ${result.message}"
+                            canSend = false,
+                            unresolvedSend = "May have been sent" +
+                                (result.transactionHash?.let { hash -> " (transaction $hash)" } ?: "") +
+                                ": ${result.message}"
                         )
                     }
                 }
