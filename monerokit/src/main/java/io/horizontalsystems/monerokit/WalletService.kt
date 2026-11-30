@@ -14,14 +14,19 @@ import io.horizontalsystems.monerokit.model.WalletManager
 import io.horizontalsystems.monerokit.util.Helper
 import io.horizontalsystems.monerokit.util.NetCipherHelper
 import java.net.InetAddress
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 class WalletService(private val context: Context) {
 
     companion object {
         var running: Boolean = false
         private const val STATUS_UPDATE_INTERVAL = 120_000L // 120s
+
+        // How long stop() waits for a call that is inside the wallet before it closes anyway
+        private const val CLOSE_WAIT_SECONDS = 60L
     }
 
     private var observer: Observer? = null
@@ -39,6 +44,28 @@ class WalletService(private val context: Context) {
     // transfer the wallet had to split has several, and the wallet drops each one a daemon took
     private var builtTxIds: List<String> = emptyList()
     private var broadcastTried = false
+
+    // Held, shared, by every call that uses the open wallet outside the monitor: a send, a fee
+    // estimate, a reconnect. stop() takes it alone before it closes the wallet, so the wallet
+    // is never freed under a call that is still inside it
+    private val walletUse = ReentrantReadWriteLock()
+
+    // Set while stop() waits for those calls: no new one begins
+    @Volatile
+    private var closing = false
+
+    // Null when the wallet is closed or being closed
+    private inline fun <T> usingWallet(call: (Wallet) -> T): T? {
+        if (closing) return null
+        val lock = walletUse.readLock()
+        lock.lock()
+        try {
+            val wallet = wallet?.takeUnless { closing } ?: return null
+            return call(wallet)
+        } finally {
+            lock.unlock()
+        }
+    }
 
     // The wallet has one status for all its calls, so a transfer that was not built leaves
     // its error where the sync callback reads it. These two tell that error from the sync's own
@@ -159,15 +186,35 @@ class WalletService(private val context: Context) {
         // and the close below would wait for it. This makes it fail now. The wallet is
         // still open here, and nothing closes it but this method.
         wallet?.interruptDaemon()
-        if (pendingSave.getAndSet(false)) {
-            // storeBlocking() acquires the native refresh lock — now free since the
-            // refresh was interrupted — so the save never races refresh mutation.
-            wallet?.storeBlocking()
+
+        // A send, a fee estimate or a reconnect may be inside the wallet, without the monitor.
+        // No new one begins, and the ones under way are waited for: their daemon requests
+        // fail now, so what is left of them is short. Closing under them would free the wallet
+        // they are using.
+        closing = true
+        val alone = walletUse.writeLock()
+        val waitUntil = System.nanoTime() + TimeUnit.SECONDS.toNanos(CLOSE_WAIT_SECONDS)
+        var held = alone.tryLock()
+        while (!held && System.nanoTime() < waitUntil) {
+            // a reconnect lets the daemon requests through again
+            wallet?.interruptDaemon()
+            held = alone.tryLock(50, TimeUnit.MILLISECONDS)
         }
-        wallet?.close()
-        wallet = null
-        listener = null
-        running = false
+        if (!held) Log.e("WalletService", "stop: a call is still inside the wallet after $CLOSE_WAIT_SECONDS s")
+        try {
+            if (pendingSave.getAndSet(false)) {
+                // storeBlocking() acquires the native refresh lock — now free since the
+                // refresh was interrupted — so the save never races refresh mutation.
+                wallet?.storeBlocking()
+            }
+            wallet?.close()
+            wallet = null
+            listener = null
+            running = false
+        } finally {
+            if (held) alone.unlock()
+            closing = false
+        }
     }
 
     fun openWallet(walletName: String, walletPassword: String): Wallet? {
@@ -276,16 +323,16 @@ class WalletService(private val context: Context) {
      *
      * @return whether the daemon answers.
      */
-    internal fun reconnect(): Boolean {
-        val wallet = wallet ?: return false
-        return try {
+    internal fun reconnect(): Boolean = usingWallet(::reconnect) ?: false
+
+    private fun reconnect(wallet: Wallet): Boolean =
+        try {
             wallet.setProxy(currentProxy())
             wallet.connectionStatus == Wallet.ConnectionStatus.ConnectionStatus_Connected
         } catch (e: RuntimeException) {
             Log.e("WalletService", "reconnect failed", e)
             false
         }
-    }
 
     // Orbot's proxy when it is on, else the JVM SOCKS proxy the in-app Tor installs, else
     // none. Every place that hands wallet2 a proxy must make this same choice, or a
@@ -438,14 +485,16 @@ class WalletService(private val context: Context) {
      * The fee the wallet works out from what the daemon tells it. A daemon failure is answered
      * with one reconnect and a second try, as in [createTransaction].
      */
-    internal fun estimateFee(txData: TxData): Long {
-        val wallet = wallet ?: throw IllegalStateException("Wallet is NULL")
+    internal fun estimateFee(txData: TxData): Long =
+        usingWallet { estimateFee(it, txData) } ?: throw IllegalStateException("Wallet is NULL")
+
+    private fun estimateFee(wallet: Wallet, txData: TxData): Long {
         try {
             return wallet.estimateTransactionFee(txData)
         } catch (e: RuntimeException) {
             if (!isDaemonError(e.message)) throw e
             Log.w("WalletService", "estimateFee: daemon error, reconnecting and retrying: ${e.message}")
-            if (!reconnect()) throw NodeUnreachableException(e.message, e)
+            if (!reconnect(wallet)) throw NodeUnreachableException(e.message, e)
         }
         try {
             return wallet.estimateTransactionFee(txData)
@@ -462,9 +511,11 @@ class WalletService(private val context: Context) {
      * @throws TransferNotBuiltException for every other reason.
      */
     internal fun createTransaction(txData: TxData) {
-        val wallet = wallet
+        usingWallet { createTransaction(it, txData) }
             ?: throw TransferNotBuiltException(SendResult.Reason.WalletClosed, "Create Transaction failed: Wallet is NULL")
+    }
 
+    private fun createTransaction(wallet: Wallet, txData: TxData) {
         builtTxIds = emptyList()
         broadcastTried = false
         val error = try {
@@ -483,7 +534,7 @@ class WalletService(private val context: Context) {
         // Tor is still reconnecting the retry fails closed (see reconnect()); the adapter
         // reopens the wallet on the new SOCKS port once Tor reports Connected.
         Log.w("WalletService", "createTransaction: daemon error, reconnecting and retrying: $error")
-        if (!reconnect()) {
+        if (!reconnect(wallet)) {
             throw NodeUnreachableException("Create Transaction failed: node is unreachable ($error)")
         }
 
@@ -531,8 +582,10 @@ class WalletService(private val context: Context) {
      * moved to another daemon: the wallet keeps the signed transaction until it is taken or
      * [discardTransaction] drops it, and a daemon that has it already answers that it took it.
      */
-    internal fun broadcastTransaction(notes: String?): Broadcast {
-        val wallet = wallet ?: return walletClosed()
+    internal fun broadcastTransaction(notes: String?): Broadcast =
+        usingWallet { broadcastTransaction(it, notes) } ?: walletClosed()
+
+    private fun broadcastTransaction(wallet: Wallet, notes: String?): Broadcast {
         val pendingTransaction = wallet.pendingTransaction
             ?: return Broadcast.Refused(Broadcast.Why.Rejected, "Send Transaction failed: no transaction was built")
 
@@ -554,7 +607,7 @@ class WalletService(private val context: Context) {
             if (!taken) return broadcastFailure(pendingTransaction.getErrorString(), pendingTransaction)
         } catch (e: RuntimeException) {
             Log.e("WalletService", "broadcast failed", e)
-            return if (this.wallet == null) walletClosed() else broadcastFailure(e.message, pendingTransaction)
+            return broadcastFailure(e.message, pendingTransaction)
         }
 
         // The transaction is out. Nothing that goes wrong from here on may be reported as a
@@ -587,6 +640,6 @@ class WalletService(private val context: Context) {
     internal fun discardTransaction() {
         builtTxIds = emptyList()
         broadcastTried = false
-        wallet?.disposePendingTransaction()
+        usingWallet { it.disposePendingTransaction() }
     }
 }
