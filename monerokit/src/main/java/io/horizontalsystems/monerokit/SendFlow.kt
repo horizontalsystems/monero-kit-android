@@ -96,6 +96,22 @@ internal fun broadcastFailure(error: String?, hash: String?): Broadcast {
     }
 }
 
+/**
+ * What a broadcast that did not take every transaction of the transfer came to. A transfer the
+ * wallet had to split is handed over one transaction at a time, from the last one, and each one
+ * the daemon takes is dropped from the wallet.
+ *
+ * @param left the ids the wallet still holds, in its order: the last one is the one whose
+ * broadcast failed.
+ * @param out the ids a daemon took, in this try or an earlier one.
+ */
+internal fun broadcastFailure(error: String?, left: List<String>, out: List<String>): Broadcast {
+    val answer = broadcastFailure(error, left.lastOrNull())
+    // Part of the transfer is in the network. A refusal of the rest must not read as "nothing
+    // was sent", which the caller would answer by sending all of it again
+    return if (answer is Broadcast.Refused && out.isNotEmpty()) Broadcast.Unanswered(out.first(), answer.message) else answer
+}
+
 // Monero adds a block every two minutes; a daemon a block or two back is only slow to hear.
 // A ping reports the top block's index, one less than the block count the wallet goes by.
 internal const val MAX_BLOCKS_BEHIND = 3L

@@ -574,12 +574,11 @@ class WalletService(private val context: Context) {
     private fun walletClosed() =
         Broadcast.Refused(Broadcast.Why.WalletClosed, "Send Transaction failed: Wallet is NULL")
 
-    // The transaction whose broadcast failed. The wallet hands a split transfer over from its
-    // last transaction and drops each one a daemon took, so it is the last one it still holds
+    // What is left of the transfer after a broadcast that failed, and what of it is out
     private fun broadcastFailure(error: String?, pendingTransaction: PendingTransaction): Broadcast {
-        // if the wallet cannot say, the first id stands for the transfer
+        // if the wallet cannot say, nothing is known to be out and the first id stands for it
         val left = runCatching { pendingTransaction.txIds() }.getOrDefault(builtTxIds.take(1))
-        return broadcastFailure(error, left.lastOrNull())
+        return broadcastFailure(error, left, builtTxIds - left.toSet())
     }
 
     private fun PendingTransaction.txIds(): List<String> =

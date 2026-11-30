@@ -95,4 +95,39 @@ class BroadcastFailureTest {
             assertFalse(asked)
         }
     }
+
+    // A transfer the wallet split: handed over from the last transaction, each one taken is dropped
+
+    @Test
+    fun unansweredMemberOfASplitTransferIsTheOneNamed() {
+        val result = broadcastFailure("no connection to daemon", left = listOf("tx-a", "tx-b"), out = listOf("tx-c"))
+
+        assertEquals(Broadcast.Unanswered("tx-b", "Send Transaction failed: no connection to daemon"), result)
+    }
+
+    // The first members are in the network: "not sent" would have the caller pay them again
+    @Test
+    fun refusalAfterPartOfASplitTransferWentOutIsNotARefusal() {
+        val rejected = "transaction <abc> was rejected by daemon with status: Failed"
+        val busy = "daemon is busy. Please try again later."
+
+        assertEquals(
+            Broadcast.Unanswered("tx-c", "Send Transaction failed: $rejected"),
+            broadcastFailure(rejected, left = listOf("tx-a", "tx-b"), out = listOf("tx-c")),
+        )
+        assertEquals(
+            Broadcast.Unanswered("tx-c", "Send Transaction failed: $busy"),
+            broadcastFailure(busy, left = listOf("tx-a"), out = listOf("tx-c", "tx-b")),
+        )
+    }
+
+    @Test
+    fun refusalWithNothingOutStaysARefusal() {
+        val rejected = "transaction <abc> was rejected by daemon with status: Failed"
+
+        assertEquals(
+            Broadcast.Refused(Broadcast.Why.Rejected, "Send Transaction failed: $rejected"),
+            broadcastFailure(rejected, left = listOf("tx-a", "tx-b"), out = emptyList()),
+        )
+    }
 }
