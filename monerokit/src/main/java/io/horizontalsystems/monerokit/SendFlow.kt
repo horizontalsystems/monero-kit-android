@@ -1,5 +1,8 @@
 package io.horizontalsystems.monerokit
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
 /** A daemon call that comes before the broadcast got no answer: nothing was sent. */
 internal class NodeUnreachableException(message: String?, cause: Throwable? = null) : Exception(message, cause)
 
@@ -153,8 +156,11 @@ internal class DaemonFailover(
  * @param currentDaemon the daemon the wallet is on.
  * @param moveTo moves the open wallet to a daemon, or reconnects it when it is on that daemon
  * already; false when the daemon does not answer the wallet.
+ * @param settled told how a send that reached the broadcast ended, also when the caller has
+ * been cancelled and gets no result.
  */
 internal class SendFlow(
+
     private val build: suspend () -> Unit,
     private val broadcast: suspend () -> Broadcast,
     private val discard: () -> Unit,
@@ -162,6 +168,7 @@ internal class SendFlow(
     private val otherDaemonsThatAnswer: suspend () -> List<DaemonNode>,
     private val moveTo: suspend (DaemonNode) -> Boolean,
     private val now: () -> Long = System::currentTimeMillis,
+    private val settled: (SendResult) -> Unit = {},
 ) {
     suspend fun run(): SendResult {
         try {
@@ -172,10 +179,15 @@ internal class SendFlow(
             return SendResult.NotSent(error.reason, error.message)
         }
 
-        return try {
-            broadcastUntilSettled()
-        } finally {
-            discard()
+        // From the first broadcast on the transfer may be in the network, so the rest is not
+        // cut off with the caller: the same transaction is still taken to the other daemons,
+        // and it is dropped only once that is over.
+        return withContext(NonCancellable) {
+            try {
+                broadcastUntilSettled().also(settled)
+            } finally {
+                discard()
+            }
         }
     }
 

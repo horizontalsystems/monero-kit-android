@@ -270,10 +270,19 @@ class MoneroKit(
                     currentDaemon = { _nodeFlow.value },
                     otherDaemonsThatAnswer = ::otherDaemonsThatAnswer,
                     moveTo = ::moveForSend,
+                    // The one trace of the outcome when the caller was cancelled meanwhile
+                    settled = { Log.i("MoneroKit", "send settled: ${it.describe()}") },
                 ).run()
             }
         }
     }
+
+    private fun SendResult.describe(): String = when (this) {
+        is SendResult.Sent -> "sent $transactionHash"
+        is SendResult.NotSent -> "not sent ($reason)"
+        is SendResult.Unknown -> "unknown, transaction ${transactionHash ?: "not named"}"
+    }
+
 
     /**
      * Moves the wallet to another daemon. An open wallet stays open and goes on from the

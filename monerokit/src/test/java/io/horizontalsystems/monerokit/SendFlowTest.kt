@@ -1,5 +1,10 @@
 package io.horizontalsystems.monerokit
 
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -239,5 +244,67 @@ class SendFlowTest {
         flow.run()
 
         assertEquals(0, discards)
+    }
+
+    // Once a broadcast may have gone out, the caller leaving must not stop the same
+    // transaction from being taken to the other daemons, nor lose how it ended
+    @Test
+    fun callerCancelledAfterTheBroadcastDoesNotCutTheSettlementShort() = runBlocking {
+        answers = mapOf(second to taken)
+        val lookingForOthers = CompletableDeferred<Unit>()
+        val goOn = CompletableDeferred<Unit>()
+        var settled: SendResult? = null
+        val flow = SendFlow(
+            build = {},
+            broadcast = {
+                broadcastsOn += daemon
+                answers[daemon] ?: unanswered
+            },
+            discard = { discards++ },
+            currentDaemon = { daemon },
+            otherDaemonsThatAnswer = {
+                lookingForOthers.complete(Unit)
+                goOn.await()
+                others
+            },
+            moveTo = { target -> true.also { daemon = target } },
+            now = { 0L },
+            settled = { settled = it },
+        )
+
+        val send = launch(Dispatchers.Default) { flow.run() }
+        lookingForOthers.await()
+        send.cancel()
+        goOn.complete(Unit)
+        send.join()
+
+        assertEquals(listOf(own, second), broadcastsOn)
+        assertEquals(SendResult.Sent("tx-1"), settled)
+        assertEquals(1, discards)
+    }
+
+    @Test
+    fun callerCancelledWhileBuildingSendsNothing() = runBlocking {
+        val building = CompletableDeferred<Unit>()
+        val flow = SendFlow(
+            build = {
+                building.complete(Unit)
+                delay(60_000)
+            },
+            broadcast = {
+                broadcastsOn += daemon
+                taken
+            },
+            discard = { discards++ },
+            currentDaemon = { daemon },
+            otherDaemonsThatAnswer = { others },
+            moveTo = { true },
+        )
+
+        val send = launch(Dispatchers.Default) { flow.run() }
+        building.await()
+        send.cancelAndJoin()
+
+        assertEquals(emptyList<DaemonNode>(), broadcastsOn)
     }
 }
