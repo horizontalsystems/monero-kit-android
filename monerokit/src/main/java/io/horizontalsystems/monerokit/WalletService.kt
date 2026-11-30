@@ -82,8 +82,10 @@ class WalletService(private val context: Context) {
     private val startLock = Any()
     private var starts = 0
 
-    // The number of the start that is asking its daemon, 0 when none is
+    // The number of the init that is asking its daemon, 0 when none is: a start's, or that of
+    // a daemon change
     private var startAsking = 0
+    private var askingIsAStart = false
 
     /** Whether the last start was let go of by [cutStartShort]. It left no open wallet. */
     @Volatile
@@ -131,6 +133,7 @@ class WalletService(private val context: Context) {
         synchronized(startLock) {
             startCutShort = false
             startAsking = ++starts
+            askingIsAStart = true
         }
         val walletStatus = try {
             initWallet(wallet, trustNode)
@@ -151,23 +154,24 @@ class WalletService(private val context: Context) {
         return walletStatus
     }
 
-    /** The start that is asking its daemon now, if one is. */
+    /** The start or daemon change that is asking its daemon now, if one is. */
     internal fun startAskingDaemon(): Int? = synchronized(startLock) { startAsking.takeIf { it != 0 } }
 
     /**
-     * Lets go of a start that waits for its daemon: it ends as a failed one and leaves no
-     * open wallet. A daemon that takes the start's request and never answers it keeps
-     * start(), and with it the monitor, until the request times out minutes later.
+     * Lets go of a start or a daemon change that waits for its daemon. A start ends as a failed
+     * one and leaves no open wallet; a daemon change goes on without its daemon's answer. A
+     * daemon that takes the request and never answers it keeps the call, and with it the
+     * monitor, until the request times out minutes later.
      *
      * Not synchronized, for that reason. init() lets daemon requests through again, so a
      * call that comes before it is lost: the caller repeats it for as long as it is true.
      *
      * @param start what [startAskingDaemon] gave.
-     * @return whether that start is still asking its daemon.
+     * @return whether that call is still asking its daemon.
      */
     internal fun cutStartShort(start: Int): Boolean = synchronized(startLock) {
         if (startAsking != start) return false
-        startCutShort = true
+        if (askingIsAStart) startCutShort = true
         wallet?.interruptDaemon()
         true
     }
@@ -286,7 +290,19 @@ class WalletService(private val context: Context) {
             // comes between the two
             daemonRequestsCut = true
             wallet.interruptDaemon()
-            if (!wallet.init(0, currentProxy())) return DaemonChange.NeedsReopen
+            // A wallet that has synced no block yet asks its new daemon in init(). One that
+            // never answers would keep the monitor for minutes, so this can be cut short like
+            // a start
+            synchronized(startLock) {
+                startAsking = ++starts
+                askingIsAStart = false
+            }
+            val initialised = try {
+                wallet.init(0, currentProxy())
+            } finally {
+                synchronized(startLock) { startAsking = 0 }
+            }
+            if (!initialised) return DaemonChange.NeedsReopen
             wallet.setTrustedDaemon(trustNode)
         } catch (e: RuntimeException) {
             Log.e("WalletService", "changeDaemon failed", e)
