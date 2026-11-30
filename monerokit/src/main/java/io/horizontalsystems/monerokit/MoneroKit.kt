@@ -92,6 +92,10 @@ class MoneroKit(
     // Held while the wallet is given a daemon: at start, and for every change after it
     private val nodeMutex = Mutex()
 
+    // One send at a time: the wallet holds a single built transfer, and a second send would
+    // replace it under the first one's broadcast
+    private val sendMutex = Mutex()
+
     // The last start left no open wallet; only another start brings one
     @Volatile
     private var startFailed = false
@@ -258,14 +262,16 @@ class MoneroKit(
         }
 
         walletService.duringSend {
-            SendFlow(
-                build = { walletService.createTransaction(txData) },
-                broadcast = { walletService.broadcastTransaction(memo) },
-                discard = walletService::discardTransaction,
-                currentDaemon = { _nodeFlow.value },
-                otherDaemonsThatAnswer = ::otherDaemonsThatAnswer,
-                moveTo = ::moveForSend,
-            ).run()
+            sendMutex.withLock {
+                SendFlow(
+                    build = { walletService.createTransaction(txData) },
+                    broadcast = { walletService.broadcastTransaction(memo) },
+                    discard = walletService::discardTransaction,
+                    currentDaemon = { _nodeFlow.value },
+                    otherDaemonsThatAnswer = ::otherDaemonsThatAnswer,
+                    moveTo = ::moveForSend,
+                ).run()
+            }
         }
     }
 
