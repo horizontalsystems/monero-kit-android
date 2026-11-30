@@ -26,6 +26,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,6 +46,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 class MoneroKit(
     private val context: Context,
@@ -96,6 +99,9 @@ class MoneroKit(
     // replace it under the first one's broadcast
     private val sendMutex = Mutex()
 
+    // Stops that have been asked for and have not run yet
+    private val pendingStops = AtomicInteger()
+
     // The last start left no open wallet; only another start brings one
     @Volatile
     private var startFailed = false
@@ -111,14 +117,29 @@ class MoneroKit(
 
     fun start() { lifecycleScope.launch { _start() } }
     fun stop() {
-        // A start that waits for its daemon keeps the thread the stop runs on
-        walletService.startAskingDaemon()?.let { start ->
-            lifecycleScope.launch(Dispatchers.IO) { cutStartShort(start) }
+        // A start or a daemon change that waits for its daemon keeps the stop waiting. It may
+        // only begin to wait after this call, while the wallet is still being opened, so it is
+        // watched for until the stop has run
+        pendingStops.incrementAndGet()
+        lifecycleScope.launch(Dispatchers.IO) {
+            while (pendingStops.get() > 0) cutShortWhatAsksTheDaemon()
         }
-        lifecycleScope.launch { _stop() }
+        lifecycleScope.launch {
+            try {
+                _stop()
+            } finally {
+                pendingStops.decrementAndGet()
+            }
+        }
     }
 
-    // init() lets daemon requests through again, so this goes on until the start has let go
+    // One look for a start or a daemon change that is asking its daemon
+    private suspend fun cutShortWhatAsksTheDaemon() {
+        walletService.startAskingDaemon()?.let { cutStartShort(it) }
+        delay(20)
+    }
+
+    // init() lets daemon requests through again, so this goes on until the call has let go
     private suspend fun cutStartShort(start: Int) {
         while (walletService.cutStartShort(start)) delay(20)
     }
@@ -283,7 +304,6 @@ class MoneroKit(
         is SendResult.Unknown -> "unknown, transaction ${transactionHash ?: "not named"}"
     }
 
-
     /**
      * Moves the wallet to another daemon. An open wallet stays open and goes on from the
      * height it has. A wallet that cannot take the daemon that way is closed and opened again
@@ -293,35 +313,22 @@ class MoneroKit(
         val target = DaemonNode(node, trustNode)
         val info = NodeInfo.fromString(node)
 
-        // A start that waits for the node being left holds nodeMutex for as long as it waits.
-        // Cut short it leaves no open wallet, and the wallet is opened on the new node below
-        if (info != null && target.node != _nodeFlow.value.node) {
-            walletService.startAskingDaemon()?.let { cutStartShort(it) }
-        }
-
-        val reopen = nodeMutex.withLock {
-            val current = _nodeFlow.value
-            if (target == current) return@withLock false
-
-            if (info == null) {
-                Log.e("MoneroKit", "setNode: not a node: ${target.node.substringAfter('@')}")
-                return@withLock false
+        // A start or a daemon change that waits for the node being left holds nodeMutex for as
+        // long as it waits, and may only begin to wait after this call. So it is watched for
+        // until the mutex is had. A start cut short leaves no open wallet, and the wallet is
+        // opened on the new node below
+        val leaving = info != null && target.node != _nodeFlow.value.node
+        val reopen = coroutineScope {
+            val watch = if (leaving) launch { while (isActive) cutShortWhatAsksTheDaemon() } else null
+            try {
+                nodeMutex.lock()
+            } finally {
+                watch?.cancel()
             }
-
-            val change = if (target.node == current.node) {
-                walletService.setTrustedDaemon(trustNode)
-                WalletService.DaemonChange.Moved
-            } else {
-                walletService.changeDaemon(info, trustNode)
-            }
-            _nodeFlow.value = target
-            nodeInfo = info
-            Log.i("MoneroKit", "setNode: ${info.name} -> $change")
-
-            when (change) {
-                WalletService.DaemonChange.Moved -> false
-                WalletService.DaemonChange.NoWallet -> startFailed
-                WalletService.DaemonChange.NeedsReopen -> true
+            try {
+                changeNode(target, info, trustNode)
+            } finally {
+                nodeMutex.unlock()
             }
         }
         if (reopen) {
@@ -331,6 +338,33 @@ class MoneroKit(
                     _start()
                 }
             }
+        }
+    }
+
+    // With nodeMutex held. Whether the wallet has to be opened again to be on the node
+    private fun changeNode(target: DaemonNode, info: NodeInfo?, trustNode: Boolean): Boolean {
+        val current = _nodeFlow.value
+        if (target == current) return false
+
+        if (info == null) {
+            Log.e("MoneroKit", "setNode: not a node: ${target.node.substringAfter('@')}")
+            return false
+        }
+
+        val change = if (target.node == current.node) {
+            walletService.setTrustedDaemon(trustNode)
+            WalletService.DaemonChange.Moved
+        } else {
+            walletService.changeDaemon(info, trustNode)
+        }
+        _nodeFlow.value = target
+        nodeInfo = info
+        Log.i("MoneroKit", "setNode: ${info.name} -> $change")
+
+        return when (change) {
+            WalletService.DaemonChange.Moved -> false
+            WalletService.DaemonChange.NoWallet -> startFailed
+            WalletService.DaemonChange.NeedsReopen -> true
         }
     }
 
