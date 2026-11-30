@@ -1,5 +1,6 @@
 package io.horizontalsystems.monerokit
 
+import io.horizontalsystems.monerokit.model.Wallet
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -41,5 +42,23 @@ class SyncErrorTest {
         val about = statusError(syncError, buildingTransfer = false, transferError = null, sendInProgress = true)
 
         assertEquals(StatusError.HeldBack, about)
+    }
+
+    // A transfer's error and a daemon that is gone can sit in the same status
+
+    private fun status(connection: Wallet.ConnectionStatus?) = Wallet.Status().apply { connectionStatus = connection }
+
+    @Test
+    fun transferErrorIsDropped_theLostConnectionIsNot() {
+        val left = withoutTheTransferError(status(Wallet.ConnectionStatus.ConnectionStatus_Disconnected))
+
+        assertEquals(false, left.isOk)
+        assertEquals(Wallet.ConnectionStatus.ConnectionStatus_Disconnected, left.connectionStatus)
+    }
+
+    @Test
+    fun transferErrorIsDropped_aLiveConnectionLeavesTheStatusOk() {
+        assertEquals(true, withoutTheTransferError(status(Wallet.ConnectionStatus.ConnectionStatus_Connected)).isOk)
+        assertEquals(true, withoutTheTransferError(status(null)).isOk)
     }
 }

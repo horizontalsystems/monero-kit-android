@@ -1,5 +1,6 @@
 package io.horizontalsystems.monerokit
 
+import io.horizontalsystems.monerokit.model.Wallet
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
@@ -78,6 +79,14 @@ internal fun statusError(
     sendInProgress -> StatusError.HeldBack
     else -> StatusError.OfTheSync
 }
+
+/**
+ * The status the sync goes by when the error in it was a transfer's: the error is dropped, the
+ * connection is kept. A daemon that is gone is a fact of its own, and a wallet that drops it
+ * with the transfer's error goes on looking synced.
+ */
+internal fun withoutTheTransferError(status: Wallet.Status): Wallet.Status =
+    Wallet.Status().apply { connectionStatus = status.connectionStatus }
 
 /**
  * Reads the wallet's words for a broadcast that did not go through. Only the two answers a

@@ -467,7 +467,13 @@ class WalletService(private val context: Context) {
                     StatusError.OfATransfer -> Unit
                 }
             }
-            val walletFullStatus = if (walletStatus.isOk) walletStatus else Status()
+            val walletFullStatus = if (walletStatus.isOk) walletStatus else withoutTheTransferError(walletStatus)
+            if (!walletFullStatus.isOk) {
+                // Under the transfer's error the daemon is gone as well. A send or a fee
+                // estimate under way deals with that itself; otherwise it is told
+                if (sendsInProgress.get() == 0 && !cutShort) observer?.onRefreshed(wallet, walletFullStatus, false)
+                return
+            }
 
             // refreshed() also fires when refresh() was interrupted before reaching
             // the chain tip (e.g. stopSync() during the initial scan). Only mark the
