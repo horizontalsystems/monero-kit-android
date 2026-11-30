@@ -35,8 +35,9 @@ class WalletService(private val context: Context) {
     // Whether the open wallet was given a daemon login. Set when the wallet is initialised.
     private var daemonLoginGiven = false
 
-    // The id of the transaction that is built and not yet out, kept over repeated broadcasts
-    private var builtTxId: String? = null
+    // The ids of the transfer that is built and not yet out, kept over repeated broadcasts. A
+    // transfer the wallet had to split has several, and the wallet drops each one a daemon took
+    private var builtTxIds: List<String> = emptyList()
     private var broadcastTried = false
 
     // The wallet has one status for all its calls, so a transfer that was not built leaves
@@ -464,7 +465,7 @@ class WalletService(private val context: Context) {
         val wallet = wallet
             ?: throw TransferNotBuiltException(SendResult.Reason.WalletClosed, "Create Transaction failed: Wallet is NULL")
 
-        builtTxId = null
+        builtTxIds = emptyList()
         broadcastTried = false
         val error = try {
             build(wallet, txData) ?: return
@@ -544,21 +545,21 @@ class WalletService(private val context: Context) {
                     "Send Transaction failed: ${pendingTransaction.getErrorString()}"
                 )
             }
-            if (builtTxId == null) builtTxId = pendingTransaction.getFirstTxIdJ()
+            if (builtTxIds.isEmpty()) builtTxIds = pendingTransaction.txIds()
             broadcastTried = true
 
             // The wallet drops each transaction the daemon took, and commit() goes on
             // answering false once a try has failed, so none left is what says all are out
             val taken = pendingTransaction.commit("", true) || pendingTransaction.getTxCount() == 0L
-            if (!taken) return broadcastFailure(pendingTransaction.getErrorString(), builtTxId)
+            if (!taken) return broadcastFailure(pendingTransaction.getErrorString(), pendingTransaction)
         } catch (e: RuntimeException) {
             Log.e("WalletService", "broadcast failed", e)
-            return if (this.wallet == null) walletClosed() else broadcastFailure(e.message, builtTxId)
+            return if (this.wallet == null) walletClosed() else broadcastFailure(e.message, pendingTransaction)
         }
 
         // The transaction is out. Nothing that goes wrong from here on may be reported as a
         // failed send, which the caller would answer by sending again.
-        val txId = builtTxId.orEmpty()
+        val txId = builtTxIds.firstOrNull().orEmpty()
         runCatching {
             wallet.disposePendingTransaction()
             if (!notes.isNullOrEmpty() && txId.isNotEmpty()) {
@@ -573,8 +574,19 @@ class WalletService(private val context: Context) {
     private fun walletClosed() =
         Broadcast.Refused(Broadcast.Why.WalletClosed, "Send Transaction failed: Wallet is NULL")
 
+    // The transaction whose broadcast failed. The wallet hands a split transfer over from its
+    // last transaction and drops each one a daemon took, so it is the last one it still holds
+    private fun broadcastFailure(error: String?, pendingTransaction: PendingTransaction): Broadcast {
+        // if the wallet cannot say, the first id stands for the transfer
+        val left = runCatching { pendingTransaction.txIds() }.getOrDefault(builtTxIds.take(1))
+        return broadcastFailure(error, left.lastOrNull())
+    }
+
+    private fun PendingTransaction.txIds(): List<String> =
+        getTxIdsJ().orEmpty().split(',').filter { it.isNotEmpty() }
+
     internal fun discardTransaction() {
-        builtTxId = null
+        builtTxIds = emptyList()
         broadcastTried = false
         wallet?.disposePendingTransaction()
     }

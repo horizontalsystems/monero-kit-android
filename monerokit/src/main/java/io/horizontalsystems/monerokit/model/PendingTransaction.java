@@ -97,6 +97,9 @@ public class PendingTransaction {
 
     public native String getFirstTxIdJ();
 
+    // every id of the transfer, in the wallet's order, joined by commas; commit() goes from the last
+    public native String getTxIdsJ();
+
     public native long getTxCount();
 
     @Getter

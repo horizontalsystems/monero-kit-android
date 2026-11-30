@@ -1902,6 +1902,22 @@ Java_io_horizontalsystems_monerokit_model_PendingTransaction_getFirstTxIdJ(JNIEn
     JNI_CATCH_RET(nullptr)
 }
 
+// Every transaction id of the transfer, in the wallet's order, joined by commas.
+// commit() hands them over from the last one and drops each one the daemon took.
+JNIEXPORT jstring JNICALL
+Java_io_horizontalsystems_monerokit_model_PendingTransaction_getTxIdsJ(JNIEnv *env, jobject instance) {
+    JNI_TRY
+    Monero::PendingTransaction *tx = getHandle<Monero::PendingTransaction>(env, instance);
+    std::vector<std::string> txids = tx->txid();
+    std::string joined;
+    for (const auto &id : txids) {
+        if (!joined.empty()) joined += ",";
+        joined += id;
+    }
+    return env->NewStringUTF(joined.c_str());
+    JNI_CATCH_RET(nullptr)
+}
+
 JNIEXPORT jlong JNICALL
 Java_io_horizontalsystems_monerokit_model_PendingTransaction_getTxCount(JNIEnv *env, jobject instance) {
     JNI_TRY
