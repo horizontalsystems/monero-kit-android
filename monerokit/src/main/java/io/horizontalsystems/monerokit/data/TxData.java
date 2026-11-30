@@ -176,6 +176,10 @@ public class TxData implements Parcelable {
     // creating the actual transaction
     // String destination, long amount are already set!
     public void createPocketChange(Wallet wallet) {
+        // A transfer that is built again, after a daemon failed, comes through here a second
+        // time: what the first time derived is dropped, so this starts from the one destination
+        resetPocketChange();
+        subaddresses = null;
         if (selectedKeyImages != null || accountIndex != 0) {
             // manual output selection is incompatible with PocketChange splitting,
             // and the PocketChange slots are subaddresses of account 0 only
