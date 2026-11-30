@@ -176,7 +176,6 @@ internal class DaemonFailover(
  * been cancelled and gets no result.
  */
 internal class SendFlow(
-
     private val build: suspend () -> Unit,
     private val broadcast: suspend () -> Broadcast,
     private val discard: () -> Unit,
