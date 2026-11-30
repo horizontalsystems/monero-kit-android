@@ -103,11 +103,13 @@ internal const val MAX_BLOCKS_BEHIND = 3L
  * height, so a daemon that is the only one to answer is still left out when the wallet is ahead
  * of it.
  *
- * @param walletHeight the height the wallet has synced to, 0 when it is not known.
+ * @param walletHeight the number of blocks the wallet has synced, 0 when it is not known.
  */
 internal fun daemonsReadyForSend(pings: List<NodePingResult>, walletHeight: Long): List<String> {
     val answered = pings.filter { it.isValid && it.responseTime < Double.MAX_VALUE }
-    val best = maxOf(walletHeight, answered.maxOfOrNull { it.height } ?: 0L)
+    // the wallet's height as a ping would report it
+    val walletTop = (walletHeight - 1).coerceAtLeast(0L)
+    val best = maxOf(walletTop, answered.maxOfOrNull { it.height } ?: 0L)
     return answered
         .filter { it.height >= best - MAX_BLOCKS_BEHIND }
         .sortedBy { it.responseTime }

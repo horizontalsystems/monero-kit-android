@@ -58,4 +58,23 @@ class DaemonsReadyForSendTest {
     fun noPings_noDaemons() {
         assertEquals(emptyList<String>(), daemonsReadyForSend(emptyList(), walletHeight = 1000))
     }
+
+    // The wallet counts blocks; a ping gives the top block's index, one less
+    @Test
+    fun daemonThreeBlocksBehindTheWallet_isKept() {
+        val walletBlocks = 1000L
+        val daemonBlocks = walletBlocks - MAX_BLOCKS_BEHIND
+        val pings = listOf(ping("three-back", 20.0, daemonBlocks - 1))
+
+        assertEquals(listOf("three-back"), daemonsReadyForSend(pings, walletHeight = walletBlocks))
+    }
+
+    @Test
+    fun daemonFourBlocksBehindTheWallet_isLeftOut() {
+        val walletBlocks = 1000L
+        val daemonBlocks = walletBlocks - MAX_BLOCKS_BEHIND - 1
+        val pings = listOf(ping("four-back", 20.0, daemonBlocks - 1))
+
+        assertEquals(emptyList<String>(), daemonsReadyForSend(pings, walletHeight = walletBlocks))
+    }
 }
