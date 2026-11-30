@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.horizontalsystems.monerokit.MoneroKit
 import io.horizontalsystems.monerokit.SendResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -212,6 +213,9 @@ class SendViewModel : ViewModel() {
                         )
                     }
                 }
+            } catch (e: CancellationException) {
+                // Not a failed send: the kit goes on settling a transfer that may be out
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(isSending = false, sendError = "Send failed: ${e.message}") }
             }
