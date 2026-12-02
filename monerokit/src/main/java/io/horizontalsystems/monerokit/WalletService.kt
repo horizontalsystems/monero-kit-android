@@ -64,6 +64,12 @@ class WalletService(private val context: Context) {
         }
     }
 
+    /**
+     * Runs a read or a local change on the open wallet, so stop() doesn't free the wallet under
+     * it. Null when the wallet is closed or being closed.
+     */
+    internal fun <T> withOpenWallet(call: (Wallet) -> T): T? = usingWallet(call)
+
     // The wallet has one status for all its calls, so a transfer that was not built leaves
     // its error where the sync callback reads it. These two tell that error from the sync's own
     @Volatile
