@@ -399,15 +399,15 @@ class MoneroKit(
         val others = fallbackNodes().filter { it.node != current }.associateBy { it.node }
         if (others.isEmpty()) return emptyList()
 
-        val walletHeight = walletService.wallet?.blockChainHeight ?: 0L
+        val walletHeight = walletService.withOpenWallet { it.blockChainHeight } ?: 0L
         return daemonsReadyForSend(pingNodes(context, others.keys.toList()), walletHeight)
             .mapNotNull { others[it] }
     }
 
     fun getUnspentOutputs(accountIndex: Int = 0): List<MoneroOutput> {
-        val wallet = walletService.wallet ?: return emptyList()
+        val coins = walletService.withOpenWallet { it.getCoinsInfos(accountIndex, true) } ?: return emptyList()
 
-        return wallet.getCoinsInfos(accountIndex, true)
+        return coins
             .filter { it.isKeyImageKnown }
             .map { coin ->
                 MoneroOutput(
@@ -423,43 +423,43 @@ class MoneroKit(
     }
 
     fun createAccount(label: String? = null): MoneroAccount {
-        val wallet = walletService.wallet ?: throw IllegalStateException("Wallet is NULL")
-
-        if (label.isNullOrBlank()) {
-            wallet.addAccount()
-        } else {
-            wallet.addAccount(label)
-        }
-        val newIndex = wallet.numAccounts - 1
-        walletService.requestSave()
-        updateAccounts(wallet)
+        val newIndex = walletService.withOpenWallet { wallet ->
+            if (label.isNullOrBlank()) {
+                wallet.addAccount()
+            } else {
+                wallet.addAccount(label)
+            }
+            walletService.requestSave()
+            updateAccounts(wallet)
+            wallet.numAccounts - 1
+        } ?: throw IllegalStateException("Wallet is NULL")
 
         return _accountsFlow.value.first { it.index == newIndex }
     }
 
     fun setAccountLabel(accountIndex: Int, label: String) {
-        val wallet = walletService.wallet ?: throw IllegalStateException("Wallet is NULL")
-
-        wallet.setAccountLabel(accountIndex, label)
-        walletService.requestSave()
-        updateAccounts(wallet)
+        walletService.withOpenWallet { wallet ->
+            wallet.setAccountLabel(accountIndex, label)
+            walletService.requestSave()
+            updateAccounts(wallet)
+        } ?: throw IllegalStateException("Wallet is NULL")
     }
 
     fun receiveAddress(accountIndex: Int): String {
-        val wallet = walletService.wallet
-        if (wallet == null) {
-            // before the wallet opens, only the primary account is known to exist;
-            // offline fallbacks are limited to it
-            if (accountIndex != 0) throw IllegalStateException("Wallet is NULL")
-            return if (seed is Seed.WatchOnly) {
-                seed.address
-            } else {
-                getAddress(seed, 0, 1)
-            }
+        val address = walletService.withOpenWallet { wallet ->
+            val lastUnusedSubaddress = getSubaddresses(wallet, accountIndex).drop(1).lastOrNull { it.txsCount == 0L }
+            lastUnusedSubaddress?.address ?: wallet.getNewSubaddress(accountIndex) ?: ""
         }
+        if (address != null) return address
 
-        val lastUnusedSubaddress = getSubaddresses(wallet, accountIndex).drop(1).lastOrNull { it.txsCount == 0L }
-        return lastUnusedSubaddress?.address ?: wallet.getNewSubaddress(accountIndex) ?: ""
+        // before the wallet opens, only the primary account is known to exist;
+        // offline fallbacks are limited to it
+        if (accountIndex != 0) throw IllegalStateException("Wallet is NULL")
+        return if (seed is Seed.WatchOnly) {
+            seed.address
+        } else {
+            getAddress(seed, 0, 1)
+        }
     }
 
     private fun updateAccounts(wallet: Wallet) {
@@ -500,17 +500,15 @@ class MoneroKit(
     }
 
     fun getSubaddresses(accountIndex: Int): List<Subaddress> {
-        val wallet = walletService.wallet
-        if (wallet == null) {
-            // before the wallet opens, only the primary account is known to exist;
-            // offline fallbacks are limited to it
-            if (accountIndex != 0) return emptyList()
-            if (seed is Seed.WatchOnly) {
-                return listOf(Subaddress(0, 0, seed.address, ""))
-            }
-            return generateSubaddresses(seed, 0, 2)
+        walletService.withOpenWallet { getSubaddresses(it, accountIndex) }?.let { return it }
+
+        // before the wallet opens, only the primary account is known to exist;
+        // offline fallbacks are limited to it
+        if (accountIndex != 0) return emptyList()
+        if (seed is Seed.WatchOnly) {
+            return listOf(Subaddress(0, 0, seed.address, ""))
         }
-        return getSubaddresses(wallet, accountIndex)
+        return generateSubaddresses(seed, 0, 2)
     }
 
     private fun getSubaddresses(wallet: Wallet, accountIndex: Int): List<Subaddress> {
@@ -524,13 +522,11 @@ class MoneroKit(
     }
 
     fun getSubaddress(accountIndex: Int, subaddressIndex: Int): Subaddress? {
-        return walletService.wallet?.getSubaddressObject(accountIndex, subaddressIndex)
+        return walletService.withOpenWallet { it.getSubaddressObject(accountIndex, subaddressIndex) }
     }
 
-    fun getKeys(): Keys? {
-        val wallet = walletService.wallet ?: return null
-
-        return Keys(
+    fun getKeys(): Keys? = walletService.withOpenWallet { wallet ->
+        Keys(
             privateSpendKey = wallet.secretSpendKey,
             publicSpendKey = wallet.publicSpendKey,
             privateViewKey = wallet.secretViewKey,
@@ -539,8 +535,7 @@ class MoneroKit(
     }
 
     fun getTxKey(txHash: String): String? {
-        val wallet = walletService.wallet ?: return null
-        val key = wallet.getTxKey(txHash)
+        val key = walletService.withOpenWallet { it.getTxKey(txHash) }
         return if (key.isNullOrEmpty()) null else key
     }
 
@@ -561,7 +556,7 @@ class MoneroKit(
             }
             selectedAmount
         } else {
-            walletService.wallet?.getUnlockedBalance(accountIndex) ?: balance.unlocked
+            walletService.withOpenWallet { it.getUnlockedBalance(accountIndex) } ?: balance.unlocked
         }
         this.amount = if (amount == spendableAmount) Wallet.SWEEP_ALL else amount
         this.destination = destination
@@ -576,9 +571,10 @@ class MoneroKit(
 
     private fun selectedOutputsAmount(selectedOutputs: List<String>, accountIndex: Int): Long {
         require(selectedOutputs.isNotEmpty()) { "No outputs selected" }
-        val wallet = walletService.wallet ?: throw IllegalStateException("Wallet is NULL")
+        val coins = walletService.withOpenWallet { it.getCoinsInfos(accountIndex, true) }
+            ?: throw IllegalStateException("Wallet is NULL")
 
-        val coinsByKeyImage = wallet.getCoinsInfos(accountIndex, true)
+        val coinsByKeyImage = coins
             .filter { it.isKeyImageKnown }
             .associateBy { it.keyImage }
 
@@ -779,10 +775,10 @@ class MoneroKit(
         val statusInfo = LinkedHashMap<String, Any>()
 
         statusInfo["Node"] = nodeInfo?.name?.let { "$it (${if (_nodeFlow.value.trusted) "trusted" else "untrusted"})" } ?: "NULL"
-        statusInfo["Wallet Status"] = walletService.wallet?.status ?: "NULL"
+        statusInfo["Wallet Status"] = walletService.withOpenWallet { it.status } ?: "NULL"
         statusInfo["Sync State"] = _syncStateFlow.value.description
         statusInfo["Last Block Height"] = lastBlockHeight ?: 0L
-        statusInfo["Wallet Height"] = walletService.wallet?.blockChainHeight ?: 0L
+        statusInfo["Wallet Height"] = walletService.withOpenWallet { it.blockChainHeight } ?: 0L
         statusInfo["Daemon Height"] = walletService.getDaemonHeight()
         statusInfo["Connection Status"] = walletService.getConnectionStatus()
         statusInfo["Kit started"] = started
