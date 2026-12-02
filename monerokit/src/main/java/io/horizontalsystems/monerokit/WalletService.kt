@@ -112,7 +112,7 @@ class WalletService(private val context: Context) {
 
     interface Observer {
         fun onRefreshed(wallet: Wallet, fullStatus: Status, full: Boolean): Boolean
-        fun onInitialWalletState(balance: Balance, txs: List<TransactionInfo?>?)
+        fun onInitialWalletState(wallet: Wallet, balance: Balance, txs: List<TransactionInfo?>?)
     }
 
     fun setObserver(obs: Observer?) {
@@ -230,7 +230,7 @@ class WalletService(private val context: Context) {
             } else {
                 try {
                     wallet.refreshHistory()
-                    observer?.onInitialWalletState(Balance(wallet.balanceAll, wallet.unlockedBalanceAll), wallet.history.all)
+                    observer?.onInitialWalletState(wallet, Balance(wallet.balanceAll, wallet.unlockedBalanceAll), wallet.history.all)
                 } catch (err: Throwable) {
                     Log.e("WalletService", "error in onInitialWalletState", err)
                 }

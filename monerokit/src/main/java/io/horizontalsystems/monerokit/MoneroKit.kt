@@ -13,9 +13,11 @@ import io.horizontalsystems.monerokit.data.Subaddress
 import io.horizontalsystems.monerokit.util.NodePinger
 import io.horizontalsystems.monerokit.data.TxData
 import io.horizontalsystems.monerokit.data.UserNotes
+import io.horizontalsystems.monerokit.model.CoinsInfo
 import io.horizontalsystems.monerokit.model.NetworkType
 import io.horizontalsystems.monerokit.model.PendingTransaction
 import io.horizontalsystems.monerokit.model.TransactionInfo
+import io.horizontalsystems.monerokit.model.Transfer
 import io.horizontalsystems.monerokit.model.Wallet
 import io.horizontalsystems.monerokit.model.Wallet.ConnectionStatus.ConnectionStatus_Connected
 import io.horizontalsystems.monerokit.model.WalletManager
@@ -45,6 +47,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -78,6 +81,14 @@ class MoneroKit(
 
     private val _allTransactionsFlow = MutableStateFlow(storage.getTransactions())
     val allTransactionsFlow: StateFlow<List<TransactionInfo>> = _allTransactionsFlow
+
+    // Destinations of self-sends read from the wallet's own outputs, by transaction hash.
+    // An empty list marks a self-send whose amount can't be told, so it isn't read again.
+    private val recoveredTransfers = ConcurrentHashMap<String, List<Transfer>>().apply {
+        _allTransactionsFlow.value
+            .filter { it.direction == TransactionInfo.Direction.Direction_Out && it.amount == 0L && !it.transfers.isNullOrEmpty() }
+            .forEach { put(it.hash, it.transfers) }
+    }
 
     private val _accountsFlow = MutableStateFlow(storage.getAccounts())
     val accountsFlow = _accountsFlow.asStateFlow()
@@ -642,12 +653,10 @@ class MoneroKit(
             return false
         }
 
-        val historyAll: List<TransactionInfo?>? = wallet.history.all
+        val historyAll = wallet.history.all?.filterNotNull()?.let { withRecoveredSelfSends(wallet, it) }
 
         if (historyAll != null) {
-            _allTransactionsFlow.update {
-                historyAll.mapNotNull { it }
-            }
+            _allTransactionsFlow.update { historyAll }
         }
 
         if (wallet.isSynchronized && !synced) {
@@ -701,20 +710,59 @@ class MoneroKit(
             .onFailure { Log.e("MoneroKit", "updateAccounts failed", it) }
 
         if (historyAll != null) {
-            storage.updateTransactions(historyAll.mapNotNull { it })
+            storage.updateTransactions(historyAll)
         }
 
         return true
     }
 
-    override fun onInitialWalletState(balance: Balance, txs: List<TransactionInfo?>?) {
+    override fun onInitialWalletState(wallet: Wallet, balance: Balance, txs: List<TransactionInfo?>?) {
         _balanceFlow.update { balance }
         storage.updateBalance(balance)
 
         txs?.let {
-            val list = it.mapNotNull { tx -> tx }
+            val list = withRecoveredSelfSends(wallet, it.filterNotNull())
             _allTransactionsFlow.update { list }
             storage.updateTransactions(list)
+        }
+    }
+
+    // Gives a mined self-send that has no destinations the ones read from its own outputs,
+    // so its sent amount isn't lost (see SelfSendRecovery). Outputs are read only for
+    // transactions that haven't been looked at yet.
+    private fun withRecoveredSelfSends(wallet: Wallet, txs: List<TransactionInfo>): List<TransactionInfo> {
+        val selfSends = txs.filter { SelfSendRecovery.needsRecovery(it) }
+        if (selfSends.isEmpty()) return txs
+
+        selfSends
+            .filter { !recoveredTransfers.containsKey(it.hash) }
+            .groupBy { it.accountIndex }
+            .forEach { (accountIndex, unread) -> recoverTransfers(wallet, accountIndex, unread) }
+
+        selfSends.forEach { tx ->
+            recoveredTransfers[tx.hash]?.takeIf { it.isNotEmpty() }?.let { tx.transfers = it }
+        }
+        return txs
+    }
+
+    private fun recoverTransfers(wallet: Wallet, accountIndex: Int, txs: List<TransactionInfo>) {
+        // null when the native listing failed; nothing is cached then, so it is tried again
+        val coins: List<CoinsInfo>? = runCatching { wallet.getCoinsInfos(accountIndex, false) }
+            .onFailure { Log.e("MoneroKit", "Listing outputs for self-sends failed", it) }
+            .getOrNull()
+        if (coins == null) return
+
+        val outputsByHash = coins.groupBy { it.txHash }
+        txs.forEach { tx ->
+            val outputs = outputsByHash[tx.hash].orEmpty().map { OwnedOutput(it.addressIndex, it.amount) }
+            val sent = SelfSendRecovery.sentOutputs(outputs)
+            val transfers = sent?.map { output ->
+                val address = runCatching { wallet.getSubaddress(accountIndex, output.subaddressIndex) }.getOrNull()
+                Transfer(output.amount, address)
+            }
+            // an address that couldn't be read leaves the transaction to be tried again
+            if (transfers != null && transfers.any { it.address.isNullOrBlank() }) return@forEach
+            recoveredTransfers[tx.hash] = transfers.orEmpty()
         }
     }
 
