@@ -29,13 +29,15 @@ public class Coins {
         this.handle = handle;
     }
 
-    public List<CoinsInfo> getAll(int accountIndex, boolean unspentOnly) {
+    // Every call rebuilds the native coin rows and frees the old ones, then reads them, so
+    // two calls at once could read rows the other has freed. They run one at a time.
+    public synchronized List<CoinsInfo> getAll(int accountIndex, boolean unspentOnly) {
         return refresh(accountIndex, unspentOnly);
     }
 
     private native List<CoinsInfo> refresh(int accountIndex, boolean unspentOnly);
 
-    public native boolean setFrozenByKeyImage(String keyImage);
+    public synchronized native boolean setFrozenByKeyImage(String keyImage);
 
-    public native boolean thawByKeyImage(String keyImage);
+    public synchronized native boolean thawByKeyImage(String keyImage);
 }

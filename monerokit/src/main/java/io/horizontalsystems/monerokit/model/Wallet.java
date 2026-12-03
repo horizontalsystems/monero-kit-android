@@ -544,11 +544,17 @@ public class Wallet {
 
     private Coins coins = null;
 
+    // One Coins per wallet: it is what the coin calls are serialized on. Not the wallet's own
+    // monitor, which store() holds while it saves
+    private final Object coinsLock = new Object();
+
     private Coins getCoins() {
-        if (coins == null) {
-            coins = new Coins(getCoinsJ());
+        synchronized (coinsLock) {
+            if (coins == null) {
+                coins = new Coins(getCoinsJ());
+            }
+            return coins;
         }
-        return coins;
     }
 
     private native long getCoinsJ();
