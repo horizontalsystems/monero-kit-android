@@ -249,9 +249,31 @@ class WalletService(private val context: Context) {
     }
 
     private fun initWallet(wallet: Wallet, trustNode: Boolean) {
-        // init already talks to the daemon, so the proxy has to be in place before it runs
-        wallet.init(0, currentProxy())
+        initKeepingScanStart(wallet)
         wallet.setTrustedDaemon(trustNode)
+    }
+
+    /**
+     * init() with the height the wallet scans from left as it was.
+     *
+     * The engine takes a wallet that has a cache file and no block in it for one that was just
+     * made, and init() then moves its scan start to the height of a daemon that is synced. A
+     * wallet gets to be that way when it is saved before its first block has come in, and what
+     * lies between its birthday and that daemon height would never be scanned: a wallet told
+     * synced, with funds and history missing. The keys file still has the birthday, so nothing
+     * would bring them back. The kit opens no wallet that is to start from the daemon's height.
+     *
+     * The sync is not running when this is called, so its next round reads the height put back.
+     */
+    private fun initKeepingScanStart(wallet: Wallet): Boolean {
+        val scanFrom = wallet.restoreHeight
+        // init already talks to the daemon, so the proxy has to be in place before it runs
+        val initialised = wallet.init(0, currentProxy())
+        if (wallet.restoreHeight != scanFrom) {
+            Log.w("WalletService", "init moved the scan start from $scanFrom to ${wallet.restoreHeight}; put back")
+            wallet.restoreHeight = scanFrom
+        }
+        return initialised
     }
 
     internal enum class DaemonChange {
@@ -297,7 +319,7 @@ class WalletService(private val context: Context) {
                 askingIsAStart = false
             }
             val initialised = try {
-                wallet.init(0, currentProxy())
+                initKeepingScanStart(wallet)
             } finally {
                 synchronized(startLock) { startAsking = 0 }
             }
