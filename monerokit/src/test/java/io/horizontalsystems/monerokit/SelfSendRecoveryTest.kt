@@ -78,6 +78,32 @@ class SelfSendRecoveryTest {
     }
 
     @Test
+    fun withTransfers_copiesTheTransaction_andLeavesTheOriginal() {
+        val original = tx().apply {
+            txKey = "key"
+            notes = "note"
+            address = "addr"
+        }
+        val transfers = listOf(Transfer(60_000_000_000, "8sub"))
+
+        val copy = SelfSendRecovery.withTransfers(original, transfers)
+
+        assertNull(original.transfers)
+        assertEquals(transfers, copy.transfers)
+        assertEquals(original.direction, copy.direction)
+        assertEquals(original.hash, copy.hash)
+        assertEquals(original.amount, copy.amount)
+        assertEquals(original.fee, copy.fee)
+        assertEquals(original.blockheight, copy.blockheight)
+        assertEquals(original.accountIndex, copy.accountIndex)
+        assertEquals(original.confirmations, copy.confirmations)
+        assertEquals("key", copy.txKey)
+        assertEquals("note", copy.notes)
+        assertEquals("addr", copy.address)
+        assertFalse(SelfSendRecovery.needsRecovery(copy))
+    }
+
+    @Test
     fun minedZeroAmountSendWithoutDestinations_needsRecovery() {
         assertTrue(SelfSendRecovery.needsRecovery(tx()))
         assertTrue(SelfSendRecovery.needsRecovery(tx(transfers = emptyList())))

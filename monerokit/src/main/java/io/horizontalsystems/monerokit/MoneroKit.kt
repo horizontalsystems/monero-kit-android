@@ -90,6 +90,9 @@ class MoneroKit(
             .forEach { put(it.hash, it.transfers) }
     }
 
+    // The copy given for a self-send, with the wallet's transaction it was made from
+    private val recoveredCopies = ConcurrentHashMap<String, Pair<TransactionInfo, TransactionInfo>>()
+
     private val _accountsFlow = MutableStateFlow(storage.getAccounts())
     val accountsFlow = _accountsFlow.asStateFlow()
 
@@ -735,10 +738,14 @@ class MoneroKit(
             .groupBy { it.accountIndex }
             .forEach { (accountIndex, unread) -> recoverTransfers(wallet, accountIndex, unread) }
 
-        selfSends.forEach { tx ->
-            recoveredTransfers[tx.hash]?.takeIf { it.isNotEmpty() }?.let { tx.transfers = it }
+        return txs.map { tx ->
+            val transfers = recoveredTransfers[tx.hash]?.takeIf { it.isNotEmpty() && SelfSendRecovery.needsRecovery(tx) }
+                ?: return@map tx
+            // the same copy while the wallet's history is the same, so an unchanged list
+            // doesn't look new to the transactions flow
+            val cached = recoveredCopies[tx.hash]?.takeIf { it.first === tx }
+            cached?.second ?: SelfSendRecovery.withTransfers(tx, transfers).also { recoveredCopies[tx.hash] = tx to it }
         }
-        return txs
     }
 
     private fun recoverTransfers(wallet: Wallet, accountIndex: Int, txs: List<TransactionInfo>) {

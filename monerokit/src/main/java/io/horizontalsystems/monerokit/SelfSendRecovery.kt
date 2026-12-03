@@ -1,6 +1,7 @@
 package io.horizontalsystems.monerokit
 
 import io.horizontalsystems.monerokit.model.TransactionInfo
+import io.horizontalsystems.monerokit.model.Transfer
 
 // An output of a transaction received by the account that sent it
 internal data class OwnedOutput(val subaddressIndex: Int, val amount: Long)
@@ -17,6 +18,19 @@ internal object SelfSendRecovery {
             !tx.isFailed &&
             tx.amount == 0L &&
             tx.transfers.isNullOrEmpty()
+
+    // A copy of the transaction with the given destinations. The wallet's own transaction
+    // objects may already be published, and are left as they are.
+    fun withTransfers(tx: TransactionInfo, transfers: List<Transfer>): TransactionInfo =
+        TransactionInfo(
+            tx.direction.ordinal, tx.isPending, tx.isFailed, tx.amount, tx.fee, tx.blockheight, tx.hash,
+            tx.timestamp, tx.paymentId, tx.accountIndex, tx.addressIndex, tx.confirmations, tx.unlockTime,
+            tx.subaddressLabel, transfers
+        ).also {
+            it.txKey = tx.txKey
+            it.notes = tx.notes
+            it.address = tx.address
+        }
 
     // The outputs that were sent, or null when they can't be told from the change.
     // wallet2 sends change to subaddress 0 of the spending account, so:
