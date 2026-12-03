@@ -230,7 +230,11 @@ class WalletService(private val context: Context) {
 
         return if (walletMgr.walletExists(path)) {
             val wallet = walletMgr.openWallet(path, walletPassword)
-            if (!wallet.status.isOk) {
+            val status = wallet.status
+            if (!status.isOk) {
+                // The caller rebuilds the wallet from its seed after this, so this line is all
+                // that is left to tell why
+                Log.e("WalletService", "openWallet: the wallet did not open: ${status.errorString}")
                 walletMgr.close(wallet)
                 null
             } else {

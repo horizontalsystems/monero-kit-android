@@ -213,6 +213,8 @@ class MoneroKit(
             var wallet = walletService.openWallet(walletId, "")
 
             if (wallet == null || wallet.restoreHeight != restoreHeight) {
+                val why = wallet?.let { "its restore height is ${it.restoreHeight}, $restoreHeight is asked for" } ?: "it did not open"
+                Log.w("MoneroKit", "the wallet is made again from its seed: $why")
                 wallet = recreateAndOpenWallet()
                 if (wallet == null) {
                     _syncStateFlow.update { SyncState.NotSynced(SyncError.InvalidNode("Invalid wallet")) }
