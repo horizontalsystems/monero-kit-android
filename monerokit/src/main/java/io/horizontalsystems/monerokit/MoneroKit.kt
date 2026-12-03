@@ -279,6 +279,9 @@ class MoneroKit(
      * Sends, and says how it ended. A daemon that fails the send is dealt with here: see
      * [SendFlow]. Blocks for seconds on decoy fetching and signing, and for longer on a daemon
      * that does not answer.
+     *
+     * @param amount in piconero, or [SEND_ALL] to send everything the account can spend (the
+     * selected outputs, when [selectedOutputs] is given) less the fee.
      */
     suspend fun send(
         amount: Long,
@@ -498,6 +501,45 @@ class MoneroKit(
         }
     }
 
+    /**
+     * What [send] with [SEND_ALL] comes to. The fee of a transfer depends on how many outputs it
+     * spends, which [estimateFee] does not know (it prices one), so the transfer is built and
+     * signed here as the send would build it, read, and dropped. Nothing is sent. Blocks for
+     * seconds on decoy fetching and signing, as a send does.
+     *
+     * When the daemon fails the wallet moves to a fallback daemon that answers and builds there.
+     *
+     * @throws IllegalStateException with the wallet's words when the transfer cannot be built,
+     * ending in "Wallet is NULL" when the wallet is not open.
+     */
+    suspend fun estimateSendAll(
+        address: String,
+        memo: String?,
+        selectedOutputs: List<String>? = null,
+        accountIndex: Int = 0
+    ): SendAllEstimate = withContext(Dispatchers.IO) {
+        val txData = try {
+            buildTxData(SEND_ALL, address, memo, selectedOutputs, accountIndex)
+        } catch (e: IllegalArgumentException) {
+            throw IllegalStateException(e.message)
+        }
+
+        try {
+            walletService.duringSend {
+                // The wallet holds one built transfer at a time; a send in progress keeps its own
+                sendMutex.withLock {
+                    DaemonFailover(::otherDaemonsThatAnswer, ::moveForSend).run {
+                        walletService.buildAndDiscard(txData)
+                    }
+                }
+            }
+        } catch (e: NodeUnreachableException) {
+            throw IllegalStateException(e.message, e)
+        } catch (e: TransferNotBuiltException) {
+            throw IllegalStateException(e.message)
+        }
+    }
+
     fun getSubaddresses(): List<Subaddress> {
         return getSubaddresses(0)
     }
@@ -554,14 +596,16 @@ class MoneroKit(
         // others get frozen during transaction creation
         val spendableAmount = if (selectedOutputs != null) {
             val selectedAmount = selectedOutputsAmount(selectedOutputs, accountIndex)
-            require(amount <= selectedAmount) {
+            require(amount == SEND_ALL || amount <= selectedAmount) {
                 "Amount $amount exceeds total of selected outputs $selectedAmount"
             }
             selectedAmount
+        } else if (amount == SEND_ALL) {
+            0L
         } else {
             walletService.withOpenWallet { it.getUnlockedBalance(accountIndex) } ?: balance.unlocked
         }
-        this.amount = if (amount == spendableAmount) Wallet.SWEEP_ALL else amount
+        this.amount = if (amount == SEND_ALL || amount == spendableAmount) Wallet.SWEEP_ALL else amount
         this.destination = destination
         mixin = MIXIN
         priority = PendingTransaction.Priority.Priority_Medium
@@ -805,6 +849,9 @@ class MoneroKit(
 
     companion object {
         const val MIXIN: Int = 0
+
+        /** The amount for [send] that sends everything the account can spend, less the fee. */
+        const val SEND_ALL: Long = Wallet.SWEEP_ALL
         const val MONERO_LEGACY_MNEMONIC_COUNT = 25
 
         fun getInstance(
@@ -1013,6 +1060,15 @@ data class NodePingResult(
 data class Balance(
     val all: Long,
     val unlocked: Long
+)
+
+/**
+ * A transfer of everything that can be spent, as built: what reaches the recipient and the fee,
+ * both in piconero.
+ */
+data class SendAllEstimate(
+    val amount: Long,
+    val fee: Long
 )
 
 data class Keys(

@@ -569,6 +569,25 @@ class WalletService(private val context: Context) {
         throw notBuilt(retryError)
     }
 
+    /**
+     * Builds and signs the transfer as [createTransaction] does, reads what it comes to, and drops
+     * it. Nothing is sent. The wallet keeps one built transfer at a time, so the caller holds the
+     * kit's send lock.
+     *
+     * @throws NodeUnreachableException when the daemon did not answer what building needs.
+     * @throws TransferNotBuiltException for every other reason.
+     */
+    internal fun buildAndDiscard(txData: TxData): SendAllEstimate {
+        try {
+            createTransaction(txData)
+            return usingWallet { wallet ->
+                wallet.pendingTransaction?.let { SendAllEstimate(amount = it.amount, fee = it.fee) }
+            } ?: throw TransferNotBuiltException(SendResult.Reason.WalletClosed, "Create Transaction failed: Wallet is NULL")
+        } finally {
+            discardTransaction()
+        }
+    }
+
     // Null when the transaction is built; else the wallet's words for why it is not
     private fun build(wallet: Wallet, txData: TxData): String? {
         wallet.disposePendingTransaction()
