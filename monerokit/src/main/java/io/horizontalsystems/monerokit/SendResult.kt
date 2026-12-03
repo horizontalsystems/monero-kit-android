@@ -35,5 +35,12 @@ sealed class SendResult {
 
         /** The daemon refused the transaction, or the wallet could not build it. */
         Failed,
+
+        /**
+         * The wallet no longer holds the transfer [MoneroKit.estimateSendAll] built: another
+         * transfer was built since, or the wallet was opened again. Nothing was sent; estimate
+         * again and show the user the new transfer.
+         */
+        EstimateExpired,
     }
 }

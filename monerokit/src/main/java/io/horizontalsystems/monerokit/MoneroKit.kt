@@ -502,10 +502,15 @@ class MoneroKit(
     }
 
     /**
-     * What [send] with [SEND_ALL] comes to. The fee of a transfer depends on how many outputs it
-     * spends, which [estimateFee] does not know (it prices one), so the transfer is built and
-     * signed here as the send would build it, read, and dropped. Nothing is sent. Blocks for
-     * seconds on decoy fetching and signing, as a send does.
+     * Builds and signs the transfer of everything the account can spend (the selected outputs,
+     * when [selectedOutputs] is given), less the fee, and says what it comes to. Nothing is sent:
+     * the wallet keeps the signed transfer, and [sendAll] broadcasts those same bytes once the
+     * user has seen this amount and fee. The fee of a transfer depends on how many outputs it
+     * spends, which [estimateFee] does not know (it prices one). Blocks for seconds on decoy
+     * fetching and signing, as a send does.
+     *
+     * The wallet holds one built transfer at a time: building another one (any send, or the next
+     * call to this) drops it, and [sendAll] then reports [SendResult.Reason.EstimateExpired].
      *
      * When the daemon fails the wallet moves to a fallback daemon that answers and builds there.
      *
@@ -529,7 +534,7 @@ class MoneroKit(
                 // The wallet holds one built transfer at a time; a send in progress keeps its own
                 sendMutex.withLock {
                     DaemonFailover(::otherDaemonsThatAnswer, ::moveForSend).run {
-                        walletService.buildAndDiscard(txData)
+                        walletService.buildAndKeep(txData)
                     }
                 }
             }
@@ -537,6 +542,29 @@ class MoneroKit(
             throw IllegalStateException(e.message, e)
         } catch (e: TransferNotBuiltException) {
             throw IllegalStateException(e.message)
+        }
+    }
+
+    /**
+     * Broadcasts the transfer [estimate] describes, as [estimateSendAll] built and signed it, and
+     * says how it ended. Nothing is built here: when the wallet no longer holds that transfer the
+     * result is [SendResult.NotSent] with [SendResult.Reason.EstimateExpired], and a new estimate
+     * is to be shown to the user before sending. A daemon that fails the broadcast is dealt with
+     * as in [send].
+     */
+    suspend fun sendAll(estimate: SendAllEstimate, memo: String?): SendResult = withContext(Dispatchers.IO) {
+        walletService.duringSend {
+            sendMutex.withLock {
+                SendFlow(
+                    build = { walletService.takeKept(estimate.transactionIds) },
+                    broadcast = { walletService.broadcastTransaction(memo) },
+                    discard = walletService::discardTransaction,
+                    currentDaemon = { _nodeFlow.value },
+                    otherDaemonsThatAnswer = ::otherDaemonsThatAnswer,
+                    moveTo = ::moveForSend,
+                    settled = { Log.i("MoneroKit", "send all settled: ${it.describe()}") },
+                ).run()
+            }
         }
     }
 
@@ -1063,12 +1091,14 @@ data class Balance(
 )
 
 /**
- * A transfer of everything that can be spent, as built: what reaches the recipient and the fee,
- * both in piconero.
+ * A transfer of everything that can be spent, as built and signed: what reaches the recipient
+ * and the fee, both in piconero, and the ids of its transactions, which [MoneroKit.sendAll] uses
+ * to find it again.
  */
 data class SendAllEstimate(
     val amount: Long,
-    val fee: Long
+    val fee: Long,
+    val transactionIds: List<String>
 )
 
 data class Keys(

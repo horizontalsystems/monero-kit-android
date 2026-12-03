@@ -570,22 +570,36 @@ class WalletService(private val context: Context) {
     }
 
     /**
-     * Builds and signs the transfer as [createTransaction] does, reads what it comes to, and drops
-     * it. Nothing is sent. The wallet keeps one built transfer at a time, so the caller holds the
-     * kit's send lock.
+     * Builds and signs the transfer as [createTransaction] does and keeps it in the wallet for
+     * [takeKept]. Nothing is sent. The wallet keeps one built transfer at a time, so the caller
+     * holds the kit's send lock.
      *
      * @throws NodeUnreachableException when the daemon did not answer what building needs.
      * @throws TransferNotBuiltException for every other reason.
      */
-    internal fun buildAndDiscard(txData: TxData): SendAllEstimate {
-        try {
-            createTransaction(txData)
-            return usingWallet { wallet ->
-                wallet.pendingTransaction?.let { SendAllEstimate(amount = it.amount, fee = it.fee) }
-            } ?: throw TransferNotBuiltException(SendResult.Reason.WalletClosed, "Create Transaction failed: Wallet is NULL")
-        } finally {
-            discardTransaction()
+    internal fun buildAndKeep(txData: TxData): SendAllEstimate {
+        createTransaction(txData)
+        val estimate = usingWallet { wallet ->
+            wallet.pendingTransaction?.let { SendAllEstimate(amount = it.amount, fee = it.fee, transactionIds = it.txIds()) }
         }
+        if (estimate == null || estimate.transactionIds.isEmpty()) {
+            discardTransaction()
+            throw TransferNotBuiltException(SendResult.Reason.WalletClosed, "Create Transaction failed: Wallet is NULL")
+        }
+        return estimate
+    }
+
+    /**
+     * Readies the transfer [buildAndKeep] kept for [broadcastTransaction]. Nothing is built.
+     *
+     * @throws TransferNotBuiltException when the wallet holds another transfer or none.
+     */
+    internal fun takeKept(transactionIds: List<String>) {
+        val held = usingWallet { wallet -> wallet.pendingTransaction?.txIds().orEmpty() }
+            ?: throw TransferNotBuiltException(SendResult.Reason.WalletClosed, "Send Transaction failed: Wallet is NULL")
+        checkKept(held, transactionIds)
+        builtTxIds = emptyList()
+        broadcastTried = false
     }
 
     // Null when the transaction is built; else the wallet's words for why it is not

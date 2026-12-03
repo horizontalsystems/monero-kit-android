@@ -10,6 +10,22 @@ internal class NodeUnreachableException(message: String?, cause: Throwable? = nu
 /** The transfer was not built, for a reason that is not the daemon's. Nothing was sent. */
 internal class TransferNotBuiltException(val reason: SendResult.Reason, message: String?) : Exception(message)
 
+/**
+ * Checks that the wallet still holds the transfer an estimate built: the transactions it holds,
+ * [held], are those the estimate named, [estimated]. Another transfer built since, or a wallet
+ * opened again, holds other ones or none.
+ *
+ * @throws TransferNotBuiltException with [SendResult.Reason.EstimateExpired] when it does not.
+ */
+internal fun checkKept(held: List<String>, estimated: List<String>) {
+    if (estimated.isEmpty() || held != estimated) {
+        throw TransferNotBuiltException(
+            SendResult.Reason.EstimateExpired,
+            "Send Transaction failed: the estimated transfer is no longer held"
+        )
+    }
+}
+
 /** What one broadcast of the built transaction came to. */
 internal sealed class Broadcast {
     /** The daemon took the transaction and the wallet recorded it. */
