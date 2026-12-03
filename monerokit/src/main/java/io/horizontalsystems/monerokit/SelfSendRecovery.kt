@@ -22,9 +22,11 @@ internal object SelfSendRecovery {
     // wallet2 sends change to subaddress 0 of the spending account, so:
     // - outputs on other subaddresses are exactly what was sent;
     // - a single output on subaddress 0 is a send to the primary address with no change;
-    // - several outputs on subaddress 0 can't be told apart, so nothing is guessed.
+    // - several outputs on subaddress 0 mean something was sent there besides the change,
+    //   and they can't be told apart, so nothing is guessed, even with other subaddresses.
     fun sentOutputs(outputs: List<OwnedOutput>): List<OwnedOutput>? {
         val paid = outputs.filter { it.amount > 0 }
+        if (paid.count { it.subaddressIndex == 0 } > 1) return null
         val toSubaddresses = paid.filter { it.subaddressIndex != 0 }
 
         val sent = when {

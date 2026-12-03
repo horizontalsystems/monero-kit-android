@@ -54,6 +54,16 @@ class SelfSendRecoveryTest {
     }
 
     @Test
+    fun sendToPrimaryAndSubaddress_withChange_cantBeTold() {
+        // 1 XMR to the primary address and 2 XMR to subaddress 3, with 0.7 XMR change
+        assertNull(
+            SelfSendRecovery.sentOutputs(
+                listOf(out(0, 1_000_000_000_000), out(3, 2_000_000_000_000), out(0, 700_000_000_000))
+            )
+        )
+    }
+
+    @Test
     fun noOutputs_cantBeTold() {
         assertNull(SelfSendRecovery.sentOutputs(emptyList()))
     }
