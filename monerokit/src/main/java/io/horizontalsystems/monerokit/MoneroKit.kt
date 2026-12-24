@@ -62,6 +62,12 @@ class MoneroKit(
     trustNode: Boolean,
     // Other daemons a send may go on through when the wallet's own fails it
     private val fallbackNodes: () -> List<DaemonNode> = { emptyList() },
+    // What the wallet's file, which holds its keys, is encrypted with. The app makes it up and
+    // keeps it; the kit only passes it on
+    private val walletPassword: String = "",
+    // The password a wallet made by an earlier version has. Such a wallet is given
+    // [walletPassword] the first time it is opened. Null when there is no such wallet
+    private val legacyWalletPassword: String? = null,
 ) : WalletService.Observer {
 
     private val kitId = UUID.randomUUID().toString()
@@ -105,6 +111,15 @@ class MoneroKit(
      * or a fee estimate had to move to one of the fallback daemons.
      */
     val nodeFlow: StateFlow<DaemonNode> = _nodeFlow.asStateFlow()
+
+    private val _openedWithPasswordFlow = MutableStateFlow(false)
+
+    /**
+     * True once the wallet has opened with the password given to the kit, a wallet made by an
+     * earlier version after it was given that password. From then on no legacy password is
+     * needed for it.
+     */
+    val openedWithPasswordFlow: StateFlow<Boolean> = _openedWithPasswordFlow.asStateFlow()
 
     // Held while the wallet is given a daemon: at start, and for every change after it
     private val nodeMutex = Mutex()
@@ -210,7 +225,7 @@ class MoneroKit(
             createWalletIfNotExists()
 
             walletService.setObserver(this@MoneroKit)
-            var wallet = walletService.openWallet(walletId, "")
+            var wallet = openWallet()
 
             if (wallet == null || wallet.restoreHeight != restoreHeight) {
                 val why = wallet?.let { "its restore height is ${it.restoreHeight}, $restoreHeight is asked for" } ?: "it did not open"
@@ -221,6 +236,7 @@ class MoneroKit(
                     return false
                 }
             }
+            _openedWithPasswordFlow.value = walletPassword.isNotEmpty()
 
             val daemon = _nodeFlow.value
             val selectedNode = NodeInfo.fromString(daemon.node)
@@ -262,7 +278,42 @@ class MoneroKit(
         deleteWalletFiles(context, walletId)
         createWalletIfNotExists()
         walletService.setObserver(this@MoneroKit)
-        return walletService.openWallet(walletId, "")
+        return walletService.openWallet(walletId, walletPassword)
+    }
+
+    /**
+     * Opens the wallet with its password. A wallet that still has the legacy password is given
+     * the new one first.
+     *
+     * Null when neither password opens the file: it is of no use then, and the caller makes the
+     * wallet again from its seed. A wallet that opens with the legacy password and could not be
+     * given the new one is not that: its file is left as it was and this throws, so the next
+     * start tries again.
+     */
+    private fun openWallet(): Wallet? {
+        val change = WalletPasswordChange(keysFile(context, walletId), passwordEngine(context, walletId))
+
+        walletService.openWallet(walletId, walletPassword)?.let {
+            change.confirm()
+            return it
+        }
+
+        val legacyPassword = legacyWalletPassword?.takeIf { it != walletPassword } ?: return null
+
+        return when (change.run(legacyPassword, walletPassword)) {
+            WalletPasswordChange.Result.NotOpened -> null
+            WalletPasswordChange.Result.Failed -> throw IllegalStateException("The wallet did not take its password")
+            WalletPasswordChange.Result.Changed -> {
+                val wallet = walletService.openWallet(walletId, walletPassword)
+                if (wallet == null) {
+                    change.putBack()
+                    throw IllegalStateException("The wallet did not open with its password")
+                }
+                change.confirm()
+                Log.i("MoneroKit", "the wallet was given its password")
+                wallet
+            }
+        }
     }
 
     private fun stopInternal() {
@@ -680,7 +731,6 @@ class MoneroKit(
         }
 
         val newWalletFile = File(walletFolder, walletId)
-        val walletPassword = ""
         val success = when (seed) {
             is Seed.Bip39,
             is Seed.Electrum -> {
@@ -884,6 +934,32 @@ class MoneroKit(
         const val SEND_ALL: Long = Wallet.SWEEP_ALL
         const val MONERO_LEGACY_MNEMONIC_COUNT = 25
 
+        /**
+         * @param walletPassword what the wallet's file, which holds its keys, is encrypted
+         * with: made up and kept by the app, and the same on every start. Not empty.
+         * @param legacyWalletPassword the password of a wallet an earlier version made, which
+         * was the empty one. The wallet is given [walletPassword] the first time it is opened,
+         * and [MoneroKit.openedWithPasswordFlow] tells when that is done. Null when the wallet
+         * has been opened with [walletPassword] before.
+         */
+        fun getInstance(
+            context: Context,
+            seed: Seed,
+            restoreDateOrHeight: String,
+            walletId: String,
+            walletPassword: String,
+            node: String,
+            trustNode: Boolean,
+            legacyWalletPassword: String? = null,
+            // Other daemons a send may go on through when the wallet's own fails it. Asked at
+            // the time of the send. Empty keeps every transfer on the daemon the wallet is on.
+            fallbackNodes: () -> List<DaemonNode> = { emptyList() },
+        ): MoneroKit {
+            require(walletPassword.isNotEmpty()) { "The wallet password is empty" }
+            return newInstance(context, seed, restoreDateOrHeight, walletId, node, trustNode, fallbackNodes, walletPassword, legacyWalletPassword)
+        }
+
+        @Deprecated("Leaves the wallet's keys in a file anyone can open. Give a wallet password.")
         fun getInstance(
             context: Context,
             seed: Seed.Bip39,
@@ -893,9 +969,10 @@ class MoneroKit(
             trustNode: Boolean,
             fallbackNodes: () -> List<DaemonNode> = { emptyList() },
         ): MoneroKit {
-            return getInstance(context, seed.toElectrum(), restoreDateOrHeight, walletId, node, trustNode, fallbackNodes)
+            return newInstance(context, seed.toElectrum(), restoreDateOrHeight, walletId, node, trustNode, fallbackNodes, "", null)
         }
 
+        @Deprecated("Leaves the wallet's keys in a file anyone can open. Give a wallet password.")
         fun getInstance(
             context: Context,
             seed: Seed,
@@ -903,9 +980,21 @@ class MoneroKit(
             walletId: String,
             node: String,
             trustNode: Boolean,
-            // Other daemons a send may go on through when the wallet's own fails it. Asked at
-            // the time of the send. Empty keeps every transfer on the daemon the wallet is on.
             fallbackNodes: () -> List<DaemonNode> = { emptyList() },
+        ): MoneroKit {
+            return newInstance(context, seed, restoreDateOrHeight, walletId, node, trustNode, fallbackNodes, "", null)
+        }
+
+        private fun newInstance(
+            context: Context,
+            seed: Seed,
+            restoreDateOrHeight: String,
+            walletId: String,
+            node: String,
+            trustNode: Boolean,
+            fallbackNodes: () -> List<DaemonNode>,
+            walletPassword: String,
+            legacyWalletPassword: String?,
         ): MoneroKit {
             val walletService = WalletService(context)
             val restoreHeight = getHeight(restoreDateOrHeight)
@@ -914,7 +1003,99 @@ class MoneroKit(
 
             NetCipherHelper.createInstance(context)
 
-            return MoneroKit(context, seed, restoreHeight, walletId, walletService, storage, node, trustNode, fallbackNodes)
+            return MoneroKit(
+                context, seed, restoreHeight, walletId, walletService, storage, node, trustNode, fallbackNodes,
+                walletPassword, legacyWalletPassword,
+            )
+        }
+
+        private fun keysFile(context: Context, walletId: String) = File(Helper.getWalletRoot(context), "$walletId.keys")
+
+        /** The ids of the wallets that have files on this device, running or not. */
+        fun walletIds(context: Context): List<String> =
+            Helper.getWalletRoot(context).listFiles { file -> file.isFile && file.name.endsWith(".keys") }.orEmpty()
+                .map { it.name.removeSuffix(".keys") }
+
+        /**
+         * Gives the keys file of a wallet that is not running its password, as a start of its
+         * kit would: see [getInstance]. For the wallets the app does not open.
+         *
+         * @return true when the keys file opens with [walletPassword] now. A failure is false
+         * as well, and leaves the keys file as it was.
+         */
+        suspend fun setWalletPassword(
+            context: Context,
+            walletId: String,
+            walletPassword: String,
+            legacyWalletPassword: String?,
+        ): Boolean {
+            require(walletPassword.isNotEmpty()) { "The wallet password is empty" }
+            // The lock every kit opens and closes its wallet under
+            return KitManager.lifecycleMutex.withLock {
+                withContext(Dispatchers.IO) {
+                    try {
+                        setWalletPassword(keysFile(context, walletId), context, walletId, walletPassword, legacyWalletPassword)
+                    } catch (e: Exception) {
+                        Log.e("MoneroKit", "the wallet file was not given its password", e)
+                        false
+                    }
+                }
+            }
+        }
+
+        private fun setWalletPassword(
+            keysFile: File,
+            context: Context,
+            walletId: String,
+            walletPassword: String,
+            legacyWalletPassword: String?,
+        ): Boolean {
+            if (!keysFile.exists()) return false
+
+            val manager = WalletManager.getInstance()
+            val change = WalletPasswordChange(keysFile, passwordEngine(context, walletId))
+            if (manager.verifyWalletPasswordOnly(keysFile.absolutePath, walletPassword)) {
+                change.confirm()
+                return true
+            }
+            val legacyPassword = legacyWalletPassword?.takeIf { it != walletPassword } ?: return false
+            if (change.run(legacyPassword, walletPassword) != WalletPasswordChange.Result.Changed) return false
+
+            // The engine has already read the keys file back with the new password
+            change.confirm()
+            return true
+        }
+
+        private fun passwordEngine(context: Context, walletId: String) = object : WalletPasswordChange.Engine {
+            override fun changePassword(from: String, to: String): WalletPasswordChange.Result {
+                val manager = WalletManager.getInstance()
+                val path = Helper.getWalletFile(context, walletId).absolutePath
+                if (!manager.walletExists(path)) return WalletPasswordChange.Result.NotOpened
+
+                val wallet = manager.openWallet(path, from)
+                if (!wallet.status.isOk) {
+                    manager.close(wallet)
+                    return WalletPasswordChange.Result.NotOpened
+                }
+                // The engine changes the password by saving the wallet over its own files, and
+                // fails when one of them is missing. A wallet that was never saved has no cache
+                // file yet, so it is saved first.
+                if (!File(path).exists()) wallet.store()
+
+                // setPassword() writes the keys file; store() the rest of the wallet
+                val taken = wallet.setPassword(to) && wallet.store()
+                val error = wallet.status.errorString
+                wallet.close()
+
+                // The keys file is what the password protects, so it has the last word
+                val keysPath = keysFile(context, walletId).absolutePath
+                return if (taken && manager.verifyWalletPasswordOnly(keysPath, to)) {
+                    WalletPasswordChange.Result.Changed
+                } else {
+                    Log.e("MoneroKit", "the wallet did not take its password: $error")
+                    WalletPasswordChange.Result.Failed
+                }
+            }
         }
 
         fun validateAddress(address: String) {
@@ -1054,6 +1235,7 @@ class MoneroKit(
                 success = cacheFile.delete()
             }
             success = File(dir, "$name.keys").delete() && success
+            WalletPasswordChange.leftovers(File(dir, "$name.keys")).forEach { it.delete() }
             val addressFile = File(dir, "$name.address.txt")
             if (addressFile.exists()) {
                 success = addressFile.delete() && success
