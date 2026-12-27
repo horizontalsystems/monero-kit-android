@@ -504,6 +504,37 @@ public class Wallet {
 
     public native void disposeTransaction(PendingTransaction pendingTransaction);
 
+    // What a watch-only wallet and the wallet that holds its spend key pass each other, as
+    // files. Each answers whether it was done; getStatus() has the reason when it was not.
+
+    /** Every output the wallet knows, or only those whose key image it lacks. */
+    public native boolean exportOutputs(String fileName, boolean all);
+
+    public native boolean importOutputs(String fileName);
+
+    /** Needs the spend key. */
+    public native boolean exportKeyImages(String fileName, boolean all);
+
+    /** Asks the daemon which of the key images are spent, and only a trusted daemon. */
+    public native boolean importKeyImages(String fileName);
+
+    /** Hands the transactions of a signed file to the daemon, and takes their key images. */
+    public native boolean submitTransaction(String fileName);
+
+    /**
+     * Signs the transactions of the file a watch-only wallet committed its transfer to.
+     * Needs the spend key.
+     *
+     * @return null when signed, else why not.
+     */
+    @Nullable
+    public String signUnsignedTx(String unsignedFileName, String signedFileName) {
+        return signUnsignedTxJ(unsignedFileName, signedFileName);
+    }
+
+    @Nullable
+    private native String signUnsignedTxJ(String unsignedFileName, String signedFileName);
+
     public long estimateTransactionFee(TxData txData) {
         return estimateTransactionFee(txData.getDestinations(), txData.getAmounts(), txData.priority.getValue());
     }

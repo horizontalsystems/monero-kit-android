@@ -16,6 +16,8 @@
  * limitations under the License.
  */
 
+#include <functional>
+#include <memory>
 #include <inttypes.h>
 #include "monerujo.h"
 #include "wallet2_api.h"
@@ -1357,8 +1359,94 @@ Java_io_horizontalsystems_monerokit_model_Wallet_createSweepUnmixableTransaction
     JNI_CATCH_RET(0)
 }
 
-//virtual UnsignedTransaction * loadUnsignedTx(const std::string &unsigned_filename) = 0;
-//virtual bool submitTransaction(const std::string &fileName) = 0;
+// The calls a watch-only wallet and the wallet that holds its spend key pass files through:
+// each answers whether the wallet did it, and the wallet's status has the reason when not.
+static jboolean withFile(JNIEnv *env, jobject instance, jstring fileName,
+                         const std::function<bool(Monero::Wallet *, const std::string &)> &call) {
+    Monero::Wallet *wallet = getHandle<Monero::Wallet>(env, instance);
+    if (wallet == nullptr) return static_cast<jboolean>(false);
+    const char *_fileName = env->GetStringUTFChars(fileName, nullptr);
+    std::string name(_fileName);
+    env->ReleaseStringUTFChars(fileName, _fileName);
+    return static_cast<jboolean>(call(wallet, name));
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_horizontalsystems_monerokit_model_Wallet_exportOutputs(JNIEnv *env, jobject instance,
+                                                               jstring fileName, jboolean all) {
+    JNI_TRY
+    return withFile(env, instance, fileName, [all](Monero::Wallet *wallet, const std::string &name) {
+        return wallet->exportOutputs(name, all);
+    });
+    JNI_CATCH_RET(0)
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_horizontalsystems_monerokit_model_Wallet_importOutputs(JNIEnv *env, jobject instance,
+                                                               jstring fileName) {
+    JNI_TRY
+    return withFile(env, instance, fileName, [](Monero::Wallet *wallet, const std::string &name) {
+        return wallet->importOutputs(name);
+    });
+    JNI_CATCH_RET(0)
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_horizontalsystems_monerokit_model_Wallet_exportKeyImages(JNIEnv *env, jobject instance,
+                                                                 jstring fileName, jboolean all) {
+    JNI_TRY
+    return withFile(env, instance, fileName, [all](Monero::Wallet *wallet, const std::string &name) {
+        return wallet->exportKeyImages(name, all);
+    });
+    JNI_CATCH_RET(0)
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_horizontalsystems_monerokit_model_Wallet_importKeyImages(JNIEnv *env, jobject instance,
+                                                                 jstring fileName) {
+    JNI_TRY
+    return withFile(env, instance, fileName, [](Monero::Wallet *wallet, const std::string &name) {
+        return wallet->importKeyImages(name);
+    });
+    JNI_CATCH_RET(0)
+}
+
+JNIEXPORT jboolean JNICALL
+Java_io_horizontalsystems_monerokit_model_Wallet_submitTransaction(JNIEnv *env, jobject instance,
+                                                                   jstring fileName) {
+    JNI_TRY
+    return withFile(env, instance, fileName, [](Monero::Wallet *wallet, const std::string &name) {
+        return wallet->submitTransaction(name);
+    });
+    JNI_CATCH_RET(0)
+}
+
+// Signs the transactions of an unsigned file into a signed one. Gives null when signed, else
+// the wallet's words for why not.
+JNIEXPORT jstring JNICALL
+Java_io_horizontalsystems_monerokit_model_Wallet_signUnsignedTxJ(JNIEnv *env, jobject instance,
+                                                                 jstring unsignedFileName,
+                                                                 jstring signedFileName) {
+    JNI_TRY
+    Monero::Wallet *wallet = getHandle<Monero::Wallet>(env, instance);
+    if (wallet == nullptr) return env->NewStringUTF("wallet is closed");
+
+    const char *_unsigned = env->GetStringUTFChars(unsignedFileName, nullptr);
+    const char *_signed = env->GetStringUTFChars(signedFileName, nullptr);
+    std::string unsignedName(_unsigned);
+    std::string signedName(_signed);
+    env->ReleaseStringUTFChars(unsignedFileName, _unsigned);
+    env->ReleaseStringUTFChars(signedFileName, _signed);
+
+    std::unique_ptr<Monero::UnsignedTransaction> tx(wallet->loadUnsignedTx(unsignedName));
+    bool isSigned = tx->status() == Monero::UnsignedTransaction::Status_Ok && tx->sign(signedName);
+    if (isSigned) return nullptr;
+
+    std::string error = tx->errorString();
+    if (error.empty()) error = "the transaction was not signed";
+    return env->NewStringUTF(error.c_str());
+    JNI_CATCH_RET(nullptr)
+}
 
 JNIEXPORT void JNICALL
 Java_io_horizontalsystems_monerokit_model_Wallet_disposeTransaction(JNIEnv *env, jobject instance,

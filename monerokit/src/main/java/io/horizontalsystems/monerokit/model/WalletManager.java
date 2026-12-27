@@ -95,6 +95,16 @@ public class WalletManager {
         return wallet;
     }
 
+    /**
+     * A wallet from its keys that lives in memory only: with no path the engine writes no
+     * keys file and no cache, and closing it stores nothing.
+     */
+    public Wallet createWalletInMemory(String password, String addressString, String viewKeyString, String spendKeyString) {
+        long walletHandle = createWalletFromKeysJ("", password, "", getNetworkType().getValue(), 0,
+                addressString, viewKeyString, spendKeyString);
+        return new Wallet(walletHandle);
+    }
+
     private native long createWalletFromKeysJ(String path, String password,
                                               String language,
                                               int networkType,

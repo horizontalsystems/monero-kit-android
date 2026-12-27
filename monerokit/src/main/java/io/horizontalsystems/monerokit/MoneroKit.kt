@@ -368,6 +368,116 @@ class MoneroKit(
         }
     }
 
+    /**
+     * Sends from a watch-only wallet, as [send] does from a wallet that holds its spend key.
+     * The transfer is built on the watch-only wallet and signed in a wallet that is made from
+     * [spendKey] in memory for this call and closed before the transfer goes out. The spend
+     * key reaches no file.
+     *
+     * @param spendKey the wallet's private spend key, 32 bytes. It is the caller's: the kit
+     * keeps no reference to it past this call, and the caller wipes it.
+     */
+    suspend fun send(
+        amount: Long,
+        address: String,
+        memo: String?,
+        spendKey: ByteArray,
+        selectedOutputs: List<String>? = null,
+        accountIndex: Int = 0
+    ): SendResult = withContext(Dispatchers.IO) {
+        val signer = try {
+            spendKeyHolder(spendKey)
+        } catch (e: IllegalStateException) {
+            return@withContext SendResult.NotSent(SendResult.Reason.Failed, e.message)
+        }
+        val txData = try {
+            buildTxData(amount, address, memo, selectedOutputs, accountIndex)
+        } catch (e: IllegalStateException) {
+            // only a closed wallet is reported this way
+            return@withContext SendResult.NotSent(SendResult.Reason.WalletClosed, e.message)
+        } catch (e: IllegalArgumentException) {
+            return@withContext SendResult.NotSent(SendResult.Reason.Failed, e.message)
+        }
+
+        sendSigned(signer, memo, "send") { walletService.createTransaction(txData) }
+    }
+
+    /**
+     * Sends the transfer [estimate] describes from a watch-only wallet: as [sendAll], signed
+     * as in [send] with a spend key.
+     */
+    suspend fun sendAll(estimate: SendAllEstimate, memo: String?, spendKey: ByteArray): SendResult = withContext(Dispatchers.IO) {
+        val signer = try {
+            spendKeyHolder(spendKey)
+        } catch (e: IllegalStateException) {
+            return@withContext SendResult.NotSent(SendResult.Reason.Failed, e.message)
+        }
+
+        sendSigned(signer, memo, "send all") { walletService.takeKept(estimate.transactionIds) }
+    }
+
+    private suspend fun sendSigned(signer: SpendKeyHolder, memo: String?, what: String, build: suspend () -> Unit): SendResult =
+        walletService.duringSend {
+            sendMutex.withLock {
+                val files = signingFiles()
+                try {
+                    files.prepare()
+                    val signedSend = SignedSend(files, signer)
+                    SendFlow(
+                        build = build,
+                        broadcast = { walletService.broadcastSigned(signedSend, memo) },
+                        discard = walletService::discardTransaction,
+                        currentDaemon = { _nodeFlow.value },
+                        otherDaemonsThatAnswer = ::otherDaemonsThatAnswer,
+                        moveTo = ::moveForSend,
+                        settled = { Log.i("MoneroKit", "$what settled: ${it.describe()}") },
+                    ).run()
+                } catch (e: IllegalStateException) {
+                    SendResult.NotSent(SendResult.Reason.Failed, e.message)
+                } finally {
+                    files.delete()
+                }
+            }
+        }
+
+    /**
+     * Has a watch-only wallet learn which of its outputs are spent. It sees what comes in, and
+     * tells a spent output from an unspent one only by its key image, which takes the spend
+     * key to make: until then its balance counts spent outputs too. A send with a spend key
+     * leaves the wallet with the key images of all it has seen so far, so this is needed for a
+     * wallet that was synced or rescanned without one, and for what was spent elsewhere.
+     *
+     * The wallet asks its daemon which of the key images are spent, and so shows the daemon
+     * that these outputs belong to one wallet. A wallet that holds its spend key never does.
+     *
+     * @param spendKey as in [send].
+     * @throws IllegalStateException with the reason when the wallet did not take the key images.
+     */
+    suspend fun importKeyImages(spendKey: ByteArray) = withContext(Dispatchers.IO) {
+        val signer = spendKeyHolder(spendKey)
+        walletService.duringSend {
+            sendMutex.withLock {
+                val files = signingFiles()
+                try {
+                    files.prepare()
+                    walletService.importKeyImages(files, signer)?.let { error("The key images were not taken: $it") }
+                } finally {
+                    files.delete()
+                }
+            }
+        }
+    }
+
+    // Under the directory Android leaves out of backups and device transfers
+    private fun signingFiles() = signingFiles(context, walletId)
+
+    private fun spendKeyHolder(spendKey: ByteArray): SpendKeyHolder {
+        val watchOnly = seed as? Seed.WatchOnly ?: error("The wallet holds its spend key")
+        check(spendKey.size == SPEND_KEY_BYTES) { "The spend key is not $SPEND_KEY_BYTES bytes" }
+        check(Wallet.isPrivateSpendKeyValid(spendKey.toHex(), watchOnly.address) == null) { "The spend key is not this wallet's" }
+        return SigningWallet(watchOnly.address, watchOnly.viewPrivateKey, spendKey)
+    }
+
     private fun SendResult.describe(): String = when (this) {
         is SendResult.Sent -> "sent $transactionHash"
         is SendResult.NotSent -> "not sent ($reason)"
@@ -932,6 +1042,7 @@ class MoneroKit(
 
         /** The amount for [send] that sends everything the account can spend, less the fee. */
         const val SEND_ALL: Long = Wallet.SWEEP_ALL
+        private const val SPEND_KEY_BYTES = 32
         const val MONERO_LEGACY_MNEMONIC_COUNT = 25
 
         /**
@@ -1218,8 +1329,13 @@ class MoneroKit(
 
         fun deleteWallet(context: Context, walletId: String): Boolean {
             context.deleteDatabase("Monero-$walletId")
+            // what a send that was cut short left of its transfer
+            signingFiles(context, walletId).delete()
             return deleteWalletFiles(context, walletId)
         }
+
+        private fun signingFiles(context: Context, walletId: String) =
+            SigningFiles(File(context.noBackupFilesDir, "monero-signing/$walletId"))
 
         private fun deleteWalletFiles(context: Context, walletId: String): Boolean {
             val walletFile: File = Helper.getWalletFile(context, walletId)

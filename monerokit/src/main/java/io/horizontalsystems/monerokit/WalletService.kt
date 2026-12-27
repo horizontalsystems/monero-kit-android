@@ -13,6 +13,7 @@ import io.horizontalsystems.monerokit.model.WalletListener
 import io.horizontalsystems.monerokit.model.WalletManager
 import io.horizontalsystems.monerokit.util.Helper
 import io.horizontalsystems.monerokit.util.NetCipherHelper
+import java.io.File
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -702,6 +703,96 @@ class WalletService(private val context: Context) {
         listener?.updated = true
         return Broadcast.Taken(txId)
     }
+
+    /**
+     * Hands the built transfer of a watch-only wallet to the daemon, signed by [send]. As
+     * [broadcastTransaction], it can be called again for the same transfer, also on another
+     * daemon: it is signed once.
+     */
+    internal fun broadcastSigned(send: SignedSend, notes: String?): Broadcast =
+        usingWallet { broadcastSigned(it, send, notes) } ?: walletClosed()
+
+    private fun broadcastSigned(wallet: Wallet, send: SignedSend, notes: String?): Broadcast {
+        val answer = try {
+            send.broadcast(watchWallet(wallet))
+        } catch (e: RuntimeException) {
+            Log.e("WalletService", "broadcast failed", e)
+            broadcastFailure(e.message, hash = null)
+        }
+        if (answer !is Broadcast.Taken) return answer
+
+        // The transaction is out. Nothing that goes wrong from here on may be reported as a
+        // failed send, which the caller would answer by sending again.
+        runCatching {
+            wallet.disposePendingTransaction()
+            if (!notes.isNullOrEmpty() && answer.hash.isNotEmpty()) {
+                wallet.setUserNote(answer.hash, notes)
+            }
+            wallet.storeBlocking()
+        }.onFailure { Log.e("WalletService", "after the broadcast", it) }
+        listener?.updated = true
+        return answer
+    }
+
+    private fun watchWallet(wallet: Wallet) = object : WatchWallet {
+        override fun commitUnsigned(file: File): String? {
+            val pendingTransaction = wallet.pendingTransaction ?: return "no transaction was built"
+            if (pendingTransaction.status !== PendingTransaction.Status.Status_Ok) return pendingTransaction.getErrorString().orEmpty()
+            // With a file name the wallet writes the transfer instead of handing it over
+            return if (pendingTransaction.commit(file.path, true)) null else pendingTransaction.getErrorString().orEmpty()
+        }
+
+        override fun exportOutputs(file: File): String? =
+            if (wallet.exportOutputs(file.path, true)) null else wallet.why()
+
+        override fun submit(file: File): String? =
+            if (wallet.submitTransaction(file.path)) null else wallet.why()
+
+        override fun pendingSentIds(): Set<String> {
+            wallet.refreshHistory()
+            return wallet.history.all.orEmpty().filterNotNull()
+                .filter { it.isPending && it.direction == TransactionInfo.Direction.Direction_Out }
+                .mapNotNull { it.hash }
+                .toSet()
+        }
+    }
+
+    /**
+     * Has the open watch-only wallet learn which of its outputs are spent: it sees what comes
+     * in, and tells a spent output from an unspent one only by its key image, which takes the
+     * spend key to make.
+     *
+     * The wallet asks its daemon which of the key images are spent, and so shows the daemon
+     * that they belong together. The engine allows that for a trusted daemon only, so the
+     * daemon is taken as trusted for this one call.
+     *
+     * @return null when done, else why not.
+     */
+    internal fun importKeyImages(files: SigningFiles, spendKey: SpendKeyHolder): String? {
+        // usingWallet answers null for a closed wallet, so "done" is the empty text in there
+        val error = usingWallet { wallet -> importKeyImages(wallet, files, spendKey).orEmpty() } ?: "Wallet is NULL"
+        // The reason is the engine's own text and names no key
+        if (error.isNotEmpty()) Log.w("WalletService", "key images not taken: $error")
+        return error.ifEmpty { null }
+    }
+
+    private fun importKeyImages(wallet: Wallet, files: SigningFiles, spendKey: SpendKeyHolder): String? {
+        if (!wallet.exportOutputs(files.outputs.path, true)) return wallet.why()
+        spendKey.exportKeyImages(files)?.let { return it }
+
+        val trusted = wallet.trustedDaemon()
+        wallet.setTrustedDaemon(true)
+        try {
+            if (!wallet.importKeyImages(files.keyImages.path)) return wallet.why()
+        } finally {
+            wallet.setTrustedDaemon(trusted)
+        }
+        runCatching { wallet.storeBlocking() }.onFailure { Log.e("WalletService", "after the key images", it) }
+        listener?.updated = true
+        return null
+    }
+
+    private fun Wallet.why(): String = status.errorString.orEmpty().ifEmpty { "the wallet gave no reason" }
 
     private fun walletClosed() =
         Broadcast.Refused(Broadcast.Why.WalletClosed, "Send Transaction failed: Wallet is NULL")
