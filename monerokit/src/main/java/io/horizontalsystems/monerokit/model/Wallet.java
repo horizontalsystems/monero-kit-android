@@ -376,7 +376,7 @@ public class Wallet {
 
     public static native boolean isAddressValid(String address, int networkType);
 
-    public static native String isKeyValid(String secret_key, String address, Boolean is_view_key, int networkType);
+    public static native String isKeyValid(String secret_key, String address, boolean is_view_key, int networkType);
 
     public static native String getPaymentIdFromAddress(String address, int networkType);
 
